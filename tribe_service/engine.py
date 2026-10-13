@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,7 +53,7 @@ TRIBE_TEXT_MODEL = os.getenv("TRIBE_TEXT_MODEL", "NousResearch/Hermes-3-Llama-3.
 TRIBE_TEXT_BATCH_SIZE = os.getenv("TRIBE_TEXT_BATCH_SIZE", "auto").strip().lower()
 TRIBE_TEXT_CUDA_MIN_TOTAL_GB = _env_float("TRIBE_TEXT_CUDA_MIN_TOTAL_GB", 7.0, 0.0)
 TRIBE_TEXT_CUDA_MIN_FREE_GB = _env_float("TRIBE_TEXT_CUDA_MIN_FREE_GB", 5.0, 0.0)
-TRIBE_OOM_FALLBACK_TEXT_DEVICE = os.getenv("TRIBE_OOM_FALLBACK_TEXT_DEVICE", "cpu").strip().lower()
+TRIBE_OOM_FALLBACK_TEXT_DEVICE = os.getenv("TRIBE_OOM_FALLBACK_TEXT_DEVICE", "none").strip().lower()
 if TRIBE_OOM_FALLBACK_TEXT_DEVICE in {"0", "false", "none", "off"}:
     TRIBE_OOM_FALLBACK_TEXT_DEVICE = ""
 TRIBE_OOM_FALLBACK_TEXT_BATCH_SIZE = _env_int("TRIBE_OOM_FALLBACK_TEXT_BATCH_SIZE", 1, 1)
@@ -1065,6 +1066,7 @@ def score_text(message: str) -> np.ndarray:
     fallback_devices = _parse_oom_fallback_devices()
     failed_attempts: list[dict[str, Any]] = []
     retry_index = 0
+    cuda_batch_retried = False
 
     while True:
         attempt_start = time.perf_counter()
@@ -1091,12 +1093,26 @@ def score_text(message: str) -> np.ndarray:
             failed_attempts.append(failed_attempt)
 
             next_device = None
+            next_batch_size = TRIBE_OOM_FALLBACK_TEXT_BATCH_SIZE
             loaded_text_device = _loaded_runtime_config.get("text_device")
-            while fallback_devices:
-                candidate = fallback_devices.pop(0)
-                if candidate != loaded_text_device:
-                    next_device = candidate
-                    break
+            loaded_text_batch_size = _loaded_runtime_config.get("text_batch_size", 0)
+            if cuda_oom:
+                # Ended inference frames retain model/tensors until the exception is released.
+                cause: BaseException | None = exc
+                seen: set[int] = set()
+                while cause is not None and id(cause) not in seen:
+                    seen.add(id(cause))
+                    traceback.clear_frames(cause.__traceback__)
+                    cause = cause.__cause__ or cause.__context__
+                if loaded_text_device == "cuda" and loaded_text_batch_size > 1 and not cuda_batch_retried:
+                    next_device, next_batch_size = "cuda", 1
+                    cuda_batch_retried = True
+                else:
+                    while fallback_devices:
+                        candidate = fallback_devices.pop(0)
+                        if candidate != loaded_text_device:
+                            next_device = candidate
+                            break
 
             if not cuda_oom or next_device is None:
                 _set_last_score_metrics(
@@ -1108,17 +1124,20 @@ def score_text(message: str) -> np.ndarray:
                         "failed_attempts": failed_attempts,
                     }
                 )
+                if cuda_oom:
+                    unload_model(text_device=loaded_text_device, text_batch_size=loaded_text_batch_size or None)
                 raise
 
             retry_index += 1
             LOGGER.warning(
-                "CUDA OOM while scoring; unloading TRIBE and retrying with text features on %s",
+                "CUDA OOM while scoring; unloading TRIBE and retrying with text features on %s batch_size=%s",
                 next_device,
+                next_batch_size,
                 exc_info=True,
             )
             unload_model(
                 text_device=next_device,
-                text_batch_size=TRIBE_OOM_FALLBACK_TEXT_BATCH_SIZE,
+                text_batch_size=next_batch_size,
             )
 
 

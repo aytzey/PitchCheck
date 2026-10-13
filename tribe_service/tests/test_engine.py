@@ -1,5 +1,7 @@
+import gc
 import os
 import sys
+import weakref
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -24,6 +26,48 @@ from tribe_service.engine import (
     PERSUASION_SIGNAL_KEYS,
     _patch_exca_no_value_alias,
 )
+
+
+@pytest.fixture
+def cuda_scoring_runtime(monkeypatch):
+    from tribe_service import engine
+    state = SimpleNamespace(attempts=[], model_refs=[], batch_size=4, fail_batch_one=False)
+
+    class CudaModel(_MockModel):
+        def predict(self, events):
+            runtime = engine._loaded_runtime_config
+            state.attempts.append((runtime["text_device"], runtime["text_batch_size"]))
+            if runtime["text_device"] == "cuda" and (runtime["text_batch_size"] > 1 or state.fail_batch_one):
+                try:
+                    raise RuntimeError("CUDA out of memory")
+                except RuntimeError as cause:
+                    raise RuntimeError("Model loading went wrong") from cause
+            return np.ones((2, 3), dtype=np.float32)
+
+    def load():
+        if engine._model is None:
+            engine._model = CudaModel()
+            state.model_refs.append(weakref.ref(engine._model))
+            engine._loaded_runtime_config = {
+                "device": "cuda",
+                "text_device": engine._runtime_text_device_override or "cuda",
+                "text_batch_size": engine._runtime_text_batch_size_override or state.batch_size,
+            }
+        return engine._model
+
+    def release():
+        gc.collect()
+        if engine._model is None:
+            assert all(ref() is None for ref in state.model_refs), "OOM traceback retained the unloaded model"
+
+    monkeypatch.setattr(engine, "_model", None)
+    monkeypatch.setattr(engine, "_loaded_runtime_config", {})
+    monkeypatch.setattr(engine, "_runtime_text_device_override", None)
+    monkeypatch.setattr(engine, "_runtime_text_batch_size_override", None)
+    monkeypatch.setattr(engine, "TRIBE_PREDICTION_CACHE_SIZE", 0)
+    monkeypatch.setattr(engine, "get_model", load)
+    monkeypatch.setattr(engine, "_release_cuda_cache", release)
+    return state
 
 
 class TestHelpers:
@@ -182,25 +226,45 @@ class TestScoreText:
         engine._patch_neuralset_hf_text_runtime()
         assert TextFeature._REPOS == []
 
-    def test_wrapped_cuda_oom_is_recovered_by_cpu_fallback(self, monkeypatch):
+    @pytest.mark.parametrize("fallback_devices", ["none", "cpu", "accelerate,cpu"])
+    def test_cuda_oom_retries_batch_one_before_offload(self, monkeypatch, cuda_scoring_runtime, fallback_devices):
         from tribe_service import engine
-        attempts = []
+        monkeypatch.setattr(engine, "TRIBE_OOM_FALLBACK_TEXT_DEVICE", fallback_devices)
+        result = engine.score_text("word " * 621)
+        np.testing.assert_array_equal(result, np.ones((2, 3), dtype=np.float32))
+        assert cuda_scoring_runtime.attempts == [("cuda", 4), ("cuda", 1)]
+        assert engine.last_score_metrics()["word_count"] == 621
+        assert len(engine.last_score_metrics()["failed_attempts"]) == 1
+        # Keep the recovered batch for later requests instead of repeating the same OOM.
+        engine.score_text("A subsequent short pitch")
+        assert cuda_scoring_runtime.attempts[-1] == ("cuda", 1)
 
-        def predict(message, *, retry_index):
-            attempts.append(retry_index)
-            if retry_index == 0:
-                try:
-                    raise RuntimeError("CUDA out of memory")
-                except RuntimeError as cause:
-                    raise RuntimeError("Model loading went wrong") from cause
-            return np.ones((2, 3), dtype=np.float32), {"ok": True}
+    @pytest.mark.parametrize("initial_batch", [1, 4])
+    def test_cuda_oom_without_offload_fails_boundedly_and_next_score_works(self, monkeypatch, cuda_scoring_runtime, initial_batch):
+        from tribe_service import engine
+        cuda_scoring_runtime.batch_size = initial_batch
+        cuda_scoring_runtime.fail_batch_one = True
+        monkeypatch.setattr(engine, "TRIBE_OOM_FALLBACK_TEXT_DEVICE", "none")
+        with pytest.raises(RuntimeError, match="Model loading went wrong"):
+            engine.score_text("word " * 621)
+        expected = [("cuda", initial_batch)] + ([("cuda", 1)] if initial_batch > 1 else [])
+        assert cuda_scoring_runtime.attempts == expected
+        assert engine._model is None
+        metrics = engine.last_score_metrics()
+        assert metrics["ok"] is False
+        assert [failure["runtime"]["text_batch_size"] for failure in metrics["failed_attempts"]] == [batch for _, batch in expected]
+        assert all(failure["error_code"] == "cuda_oom" for failure in metrics["failed_attempts"])
+        cuda_scoring_runtime.fail_batch_one = False
+        assert engine.score_text("The next short request succeeds").shape == (2, 3)
+        assert cuda_scoring_runtime.attempts[-1] == ("cuda", 1)
 
+    def test_wrapped_cuda_oom_is_recovered_by_cpu_fallback(self, monkeypatch, cuda_scoring_runtime):
+        from tribe_service import engine
+        cuda_scoring_runtime.fail_batch_one = True
         monkeypatch.setattr(engine, "TRIBE_OOM_FALLBACK_TEXT_DEVICE", "cpu")
-        monkeypatch.setattr(engine, "_score_text_once", predict)
-        monkeypatch.setattr(engine, "unload_model", lambda **kwargs: None)
         result = engine.score_text("Wrapped OOM recovery regression check")
         assert result.shape == (2, 3)
-        assert attempts == [0, 1]
+        assert cuda_scoring_runtime.attempts == [("cuda", 4), ("cuda", 1), ("cpu", 1)]
 
     def test_text_model_survives_between_pitches_but_unload_option_is_respected(self, monkeypatch):
         from tribe_service import engine

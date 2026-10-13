@@ -692,7 +692,10 @@ def test_refine_rejects_length_mismatch_after_measuring_all_candidates(monkeypat
 def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_drafts(monkeypatch):
     import json
     import httpx
-    from tribe_service import llm_layer
+    import numpy as np
+    import pandas as pd
+    from types import SimpleNamespace
+    from tribe_service import engine, evaluation, llm_layer
     original = 'benimle çilekeş konserine gelmelisin harika bi grup çok eğlencez'
     drafts = ['Çilekeş konserine benimle gelir misin? Yanımda sen ol istiyorum.',
               'Çilekeş zevkime güvenmediğini biliyorum, eşlik etme teklifim hâlâ var. Beraber gidelim mi?',
@@ -702,13 +705,30 @@ def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_draf
     served_model = 'z-ai/glm-5.3-flash:served-version'
     monkeypatch.setattr(llm_layer, 'OPENROUTER_API_KEY', 'test-key')
     monkeypatch.setattr(llm_layer, 'OPENROUTER_REASONING_EFFORT', 'high')
+    monkeypatch.setattr(engine, 'TRIBE_TEXT_INPUT_MODE', 'direct')
+    labels, _ = evaluation.load_atlas()
     def measure(text):
         events.append(('measure', text))
-        return [[.2]]
+        # Synthetic predictions use the real atlas: identical absolute traces,
+        # opposite signed patterns let c2 beat c1 without inventing fMRI labels.
+        matrix = np.full((4, 20484), -.25, dtype=np.float32)
+        matrix[:, labels == 7] = .8
+        matrix[:, labels == 5] = .5
+        if text in (original, drafts[0]):
+            matrix *= -1
+        matches = list(engine._WORD_RE.finditer(text))
+        word_events = pd.DataFrame([{'type': 'Word', 'text': match.group(), 'sentence_char': match.start(),
+                                     'start': index * .4, 'duration': .32, 'timeline': 'default'}
+                                    for index, match in enumerate(matches)])
+        duration = len(matches) * .4 / 4
+        segments = [SimpleNamespace(start=index * duration, duration=duration, timeline='default') for index in range(4)]
+        metadata = engine._prediction_metadata(text, word_events, segments, matrix.shape)
+        metadata['runtime_provenance'] = {'model_id': 'facebook/tribev2', 'text_model': 'meta-llama/Llama-3.2-3B',
+                                          'text_input_mode': 'direct', 'mode': 'model', 'device': 'cpu',
+                                          'text_device': 'cpu', 'text_batch_size': 1}
+        return engine.PredictionArray(matrix, metadata)
     def analysis(*args, **kwargs):
-        return ({}, {'segments': 4, 'voxel_count': 20484, 'temporal_trace': [.2, .5, .1, .3],
-                     'temporal_trace_basis': 'synthetic_word_order'},
-                {key: 50.0 for key in service_app.PERSUASION_SIGNAL_LABELS})
+        return engine.analyze_predictions(*args, **kwargs)
     def post(url, **kwargs):
         payload = kwargs['json']
         if url.endswith('/decisions'):
@@ -717,11 +737,22 @@ def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_draf
             if 'relationship' in questions:
                 assert events[0] == ('measure', original)
                 assert state['baseline']['voxel_count'] == 20484
-                assert state['baseline']['temporal_trace'] == [.2, .5, .1, .3]
+                signed = state['baseline']['signed_cortical_evidence']
+                assert signed['available'] is True
+                assert signed['feature_version'] == 'signed_cortical_patterns_v1'
+                assert signed['features']['default_contrast'] < 0
+                assert signed['compatibility']['text_model'] == 'meta-llama/Llama-3.2-3B'
+                assert 'temporal_trace' not in state['baseline']
+                assert 'response_shape' not in state['baseline']
+                assert state['localized_trace'] is None
+                assert set(state['repair_targets']) == {'whole'}
+                assert state['structural_hypothesis']['objective'] == state['controlled_interventions'][0]['target_feature']
                 selected = {'relationship': 'romantic', 'objection': 'taste', 'angle': 'company',
                             'tone': 'warm', 'repair': 'recipient'}
             else:
                 assert [row['message'] for row in state['measurements']] == [original, *drafts]
+                assert all(row['signed_cortical_evidence']['available'] for row in state['measurements'])
+                assert all('temporal_trace' not in row for row in state['measurements'])
                 selected = {'winner': winner[0]}
             answers = {}
             for name, q in questions.items():
@@ -747,8 +778,10 @@ def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_draf
             assert payload['max_tokens'] == 1536
             assert kwargs['timeout'] == llm_layer.OPENROUTER_TIMEOUT
             prompt = payload['messages'][1]['content']
-            assert 'company' in prompt and 'approximate_word_order' in prompt
-            assert 'continuity' in prompt
+            assert 'company' in prompt and 'controlled_interventions' in prompt
+            target_feature = events[1][1]['controlled_interventions'][0]['target_feature']
+            assert '"objective": "' + target_feature + '"' in prompt
+            assert 'baseline_windows' not in prompt
             assert 'temporal_trace' not in prompt
             assert '15 saniyelik klip' not in prompt
             plans = [{'anchor': 'çilekeş', 'idea': idea, 'message': draft}
@@ -779,6 +812,11 @@ def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_draf
     assert proof['writer_call']['usage'] == {'completion_tokens': 300, 'cost': .0002}
     assert proof['quality_model'].startswith('typesafe/jev-')
     assert proof['evaluations'][3]['eligible'] is False
+    assert proof['evaluations'][2]['empirical_objective']['neural_score'] > proof['evaluations'][1]['empirical_objective']['neural_score']
+    assert proof['selection_policy']['trace_preference_applied'] is True
+    assert all(len(row['segment_alignment']) == 4 for row in proof['evaluations'])
+    assert all(0 <= segment['start_char'] < segment['stop_char'] <= len(row['message'])
+               for row in proof['evaluations'] for segment in row['segment_alignment'])
     assert result['methodology'] == 'tribe_jev_planned_refinement'
     # Even Jev's preferred candidate cannot bypass the deterministic fact guard.
     events.clear()

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from typing import Any
-from tribe_service.evaluation import feature_opportunities
+from tribe_service.evaluation import feature_opportunities, cortical_diagnostic_score
 
 
 def _safe_score(axes: dict[str, dict[str, Any]], key: str, default: float = 50.0) -> float:
@@ -24,6 +24,10 @@ def _safe_score(axes: dict[str, dict[str, Any]], key: str, default: float = 50.0
 
 def _trace_values(fmri_summary: dict[str, Any] | None) -> list[float]:
     if not isinstance(fmri_summary, dict):
+        return []
+    if "empirical_evidence" in fmri_summary:
+        # The absolute trace cannot localize the signed aggregate objective.
+        # Exact model intervals remain API diagnostics; do not invent weak spans.
         return []
     raw = fmri_summary.get("temporal_trace") or []
     values: list[float] = []
@@ -71,10 +75,11 @@ def localize_pitch_segments(
     message: str,
     fmri_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Pinpoint, from the TRIBE trace, exactly which spans of the pitch are the
-    opener, the peak, the weakest moment, the biggest attention drop, and the
-    close — each tied to the real text. This removes the guesswork the LLM was
-    previously asked to do from a raw segment list.
+    """Localize legacy absolute-response diagnostics, never the signed objective.
+
+    Signed evidence has no implied single weak span: its aggregate readout does
+    not provide a validated per-segment attribution. Exact intervals remain in
+    the API even when this legacy localization is omitted.
     """
     trace = _trace_values(fmri_summary)
     n = len(trace)
@@ -365,10 +370,10 @@ def build_tribe_synthesis(
     """
     if any(item.get("basis") == "signed_cortical_patterns_v1" for item in neuro_axes.values()):
         empirical = (fmri_summary or {}).get("empirical_evidence", {}) or {}
-        features = empirical.get("features", {})
+        features = empirical.get("features", {}) if empirical.get("available") and empirical.get("quality_weight", 0) > 0 else {}
         opportunities = feature_opportunities(empirical)
         synthesis = {"items": [{"key": item["target_feature"], "kind": "model_pattern_hypothesis", "label": item["target_feature"].replace("_", " "),
-                                 "score": round(50 + 25 * max(-2, min(2, features[item["target_feature"]])), 1),
+                                 "score": round(cortical_diagnostic_score(item["target_feature"], empirical), 1),
                                  "implication": "Observed signed model-network pattern; its usefulness for message outcomes requires independent testing.",
                                  "lever": item["operation"], "expected_direction": item["expected_direction"],
                                  "readout_weight": item["readout_weight"], "objective_opportunity": item["objective_opportunity"],

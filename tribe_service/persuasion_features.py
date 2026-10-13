@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from typing import Any
-from tribe_service.evaluation import shared_objective
+from tribe_service.evaluation import shared_objective, cortical_diagnostic_score
 
 
 NEURO_AXIS_WEIGHTS = {
@@ -373,7 +373,7 @@ def neuro_axes_from_analysis(neural_signals: dict[str, float], evidence: dict[st
                     "social_sharing": ("default_contrast", "Default-network contrast hypothesis"),
                     "encoding_attention": ("attention_contrast", "Attention-network signed contrast"),
                     "processing_fluency": ("continuity", "Regional-pattern continuity")}
-        return {key: {"label": label, "score": round(clamp(50 + 40 * _safe_float(features.get(feature))), 1),
+        return {key: {"label": label, "score": round(cortical_diagnostic_score(feature, empirical), 1),
                       "weight": NEURO_AXIS_WEIGHTS[key], "contribution": 0.0,
                       "analogue": "Atlas-defined cortical network; interpretive hypothesis only",
                       "evidence": [f"{feature}={features.get(feature, 'unavailable')}"],

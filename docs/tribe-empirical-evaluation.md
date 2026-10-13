@@ -56,6 +56,24 @@ inventing a neural difference. Without context facets, the neural utility is
 returned alone. The LLM's holistic scalar is diagnostic and never a training
 label or a substitute for facets.
 
+Continuity's frozen readout value remains `-mean(abs(diff(focus)))` in `[-2, 0]`.
+Its **diagnostic display** maps that known domain to 0–100: stable supported
+patterns can display 100 and strong oscillation displays low values. Missing,
+zero or numerically unusable evidence displays neutral 50. The compatibility
+keys `clarity` and `processing_fluency` describe regional predicted-pattern
+continuity here, not measured human clarity or fluency. This display correction
+does not change the feature schema, fitted coefficients or shared utility.
+
+Refinement applies a **3-point context tolerance** before common-objective
+selection when the original is eligible: a candidate below original context
+minus three cannot win through neural utility. Three points is a small bounded
+policy allowance for minor differences in context assessment, not an empirically
+validated persuasion threshold. Within that allowance, TRIBE retains its 60%
+role at full numerical quality. An ineligible original imposes no context floor.
+Rejected rows expose `context_rejection` with scores, tolerance and reason.
+Context facets are assessed by different score/refinement interpreters; sharing
+the formula does not promise identical facet judgments across separate calls.
+
 ## Segment alignment and controlled drafts
 
 Upstream [`predict`](https://github.com/facebookresearch/tribev2/blob/af58661791a351a448a489042a28f6c37e1c14b7/tribev2/demo_utils.py)
@@ -66,6 +84,13 @@ does not apply the upstream five-second compensation again. Direct-text
 intervals remain explicitly **synthetic word order**, not elapsed recipient
 time or measured attention. If offsets are unavailable, legacy proportional
 localization is explicitly approximate; actual model intervals remain available.
+The absolute-amplitude trace is kept as an API diagnostic. It does **not** select
+weak/peak repair spans in the primary signed-evidence report, planner or writer.
+Those briefs use the active readout's ranked signed interventions and choose
+the text to edit from its actual meaning and recipient context. No per-segment
+decomposition of the aggregate objective is invented. When regional evidence
+is missing/zero, neural guidance is explicitly unavailable and contextual
+commentary remains usable; absolute weak-span guidance is not reactivated.
 
 The ndarray return contract of `score_text` is retained. Per-request scalar
 metadata travels with the result and its bounded cache copies; no segment,

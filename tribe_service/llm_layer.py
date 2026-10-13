@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 
 from tribe_service import native_core
-from tribe_service.evaluation import shared_objective, compare_objectives, feature_opportunities
+from tribe_service.evaluation import shared_objective, compare_objectives, feature_opportunities, cortical_diagnostic_score
 from tribe_service.schemas import MAX_MESSAGE_CHARS
 from tribe_service.research_synthesis import build_tribe_synthesis, localize_pitch_segments
 from tribe_service.persuasion_features import (
@@ -74,6 +74,7 @@ OPENROUTER_SELF_CONSISTENCY_SAMPLES = _env_int("OPENROUTER_SELF_CONSISTENCY_SAMP
 OPENROUTER_ENABLED = bool(OPENROUTER_API_KEY and OPENROUTER_MODEL)
 
 LOGGER = logging.getLogger(__name__)
+REFINE_CONTEXT_TOLERANCE = 3.0
 
 CANONICAL_BREAKDOWN = [
     ("emotional_resonance", "Emotional Resonance"),
@@ -228,11 +229,10 @@ def _json_dumps(data: Any) -> str:
 
 
 def _localization_section(localization: dict[str, Any] | None) -> str:
-    """Render the deterministic segment localization as directive guidance so the
-    LLM does not have to find the weak spans itself."""
+    """Render legacy amplitude diagnostics without prescribing text repairs."""
     if not isinstance(localization, dict):
         return ""
-    lines = ["\n## Deterministic Segment Localization (computed from the TRIBE trace — trust these spans)"]
+    lines = ["\n## Deterministic Segment Localization (legacy absolute-response diagnostics)"]
     opener = localization.get("opener") or {}
     if opener:
         lines.append(
@@ -243,13 +243,13 @@ def _localization_section(localization: dict[str, Any] | None) -> str:
     if peak:
         lines.append(
             f'- Strongest predicted moment: segment {peak.get("segment")}/{peak.get("of")} '
-            f'(~{peak.get("position_pct", 0)}% through): "{peak.get("text", "")}". Preserve or move earlier.'
+            f'(~{peak.get("position_pct", 0)}% through): "{peak.get("text", "")}".'
         )
     weak = localization.get("weakest") or {}
     if weak:
         lines.append(
             f'- Weakest predicted moment: segment {weak.get("segment")}/{weak.get("of")}: '
-            f'"{weak.get("text", "")}". Prime rewrite target.'
+            f'"{weak.get("text", "")}".'
         )
     cliff = localization.get("attention_cliff")
     if isinstance(cliff, dict):
@@ -263,7 +263,7 @@ def _localization_section(localization: dict[str, Any] | None) -> str:
         "This is a model-response diagnostic, not measured attention or CTA effectiveness."
     )
     lines.append(
-        "Localize every strength, risk, and top move to these spans; do not re-derive the weak point yourself."
+        "Absolute response magnitude does not identify a persuasion weakness or prescribe a repair. Choose text points from their meaning and recipient context."
     )
     return "\n".join(lines)
 
@@ -278,6 +278,8 @@ def _build_user_prompt(
     raw_features: dict[str, float] | None = None,
 ) -> str:
     persuasion_evidence = persuasion_evidence or analyze_persuasion_text(message, persona, platform)
+    if "empirical_evidence" in (fmri_summary or {}):
+        persuasion_evidence = {**persuasion_evidence, "empirical_evidence": fmri_summary["empirical_evidence"]}
     neural_score = neural_score_from_signals(neural_signals)
     neuro_axes = neuro_axes_from_analysis(neural_signals, persuasion_evidence)
     neuro_axis_score = neuro_axis_score_from_axes(neuro_axes)
@@ -293,7 +295,8 @@ def _build_user_prompt(
 
     # Build temporal trace section if fMRI data available.
     temporal_section = ""
-    if fmri_summary and fmri_summary.get("temporal_trace"):
+    if (fmri_summary and "empirical_evidence" not in persuasion_evidence
+            and "empirical_evidence" not in fmri_summary and fmri_summary.get("temporal_trace")):
         trace = fmri_summary["temporal_trace"]
         n = len(trace)
         if n > 48:
@@ -354,7 +357,7 @@ Judge structure, length, opener, and CTA against these norms.
 
 ## Neural × Research Synthesis (deterministic, citation-anchored)
 {_json_dumps(_prompt_synthesis)}
-Read this synthesis as pre-digested evidence linking THIS pitch's TRIBE geometry to published findings. Verify each item against the segment map and the pitch text; your top moves should normally execute the strongest levers listed here unless the text clearly contradicts them.{_localization_section(_prompt_synthesis.get("localization"))}
+Use this synthesis to form the stated signed model-pattern hypotheses. Choose the actual text to edit from its meaning and recipient context; absolute-amplitude low/peak spans do not prescribe repairs. If regional evidence is unavailable, give ordinary context-based commentary and disclose unavailable neural guidance.{_localization_section(_prompt_synthesis.get("localization"))}
 
 ## Calibration Prior
 {_json_dumps({
@@ -384,7 +387,7 @@ Analyze this pitch for the target persona. Use the primary signed cortical evide
 Quality bar for strengths, risks, rewrites, and top moves:
 - Every strength and risk must point at a specific part of the pitch (quote or paraphrase it) and say why it works or fails for THIS persona on THIS channel. Plain language; no axis or signal names.
 - Rewrite "before" must be a verbatim snippet from the pitch; "after" must be ready to paste, in the same language, with no invented facts, customers, metrics, or dates.
-- Prioritize rewrites that repair the weakest temporal segments and weakest evidence; do not suggest cosmetic synonym swaps.
+- Prioritize the signed model-pattern interventions and actual factual/context issues; choose source snippets from their meaning, not absolute temporal minima. Do not suggest cosmetic synonym swaps.
 - "top_moves" is the heart of the report: the 1-3 highest-leverage changes, ranked by expected impact on whether the persona acts. Each must be concrete enough to execute immediately. If only one thing truly matters, return one move, not three.
 
 Return JSON with this exact shape:
@@ -819,6 +822,8 @@ def _generate_neural_report(
 ) -> dict[str, Any]:
     """Generate a deterministic neural-only report from TRIBE evidence."""
     evidence = persuasion_evidence or analyze_persuasion_text(message, persona, platform)
+    if "empirical_evidence" in (fmri_summary or {}):
+        evidence = {**evidence, "empirical_evidence": fmri_summary["empirical_evidence"]}
     neural_score = neural_score_from_signals(neural_signals)
     neuro_axes = neuro_axes_from_analysis(neural_signals, evidence)
     neuro_axis_score = neuro_axis_score_from_axes(neuro_axes)
@@ -854,8 +859,8 @@ def _generate_neural_report(
                          "because": "Bölgesel model kanıtı olmadığı için belirli bir nöral yön önerilemiyor." if turkish else "No specific neural direction can be recommended while regional evidence is unavailable.", "principle": "controlled_comparison"}]
         return {"persuasion_score": int(round(objective["final_score"])), "verdict": _score_label(objective["final_score"], turkish),
                 "narrative": narrative.strip(), "persona_summary": persona.strip(),
-                "breakdown": [{"key": key, "label": turkish_label if turkish else label, "score": int(round(clamp(50 + 40 * _safe_float(evidence["empirical_evidence"].get("features", {}).get(feature))))),
-                               "explanation": "Kortikal örüntü hipotezi; alıcı ölçümü değil." if turkish else "Cortical-pattern hypothesis; not a recipient measurement."}
+                "breakdown": [{"key": key, "label": turkish_label if turkish else label, "score": int(round(cortical_diagnostic_score(feature, evidence["empirical_evidence"]))),
+                               "explanation": "Tahmini kortikal örüntü göstergesi; alıcının açıklık veya akıcılık ölçümü değil." if turkish else "Predicted cortical-pattern diagnostic; not measured recipient clarity or fluency."}
                               for key, feature, label, turkish_label in [("emotional_resonance", "limbic_contrast", "Cortical limbic contrast", "Limbik ağ örüntüsü"),
                                                         ("clarity", "continuity", "Regional continuity", "Bölgesel süreklilik"), ("urgency", "opening", "Opening pattern", "Açılış örüntüsü"),
                                                         ("credibility", "control_contrast", "Cortical control contrast", "Kontrol ağı örüntüsü"), ("personalization_fit", "default_contrast", "Default-network pattern", "Varsayılan ağ örüntüsü")]],
@@ -1022,15 +1027,15 @@ def _generate_neural_report(
         for index, (_, move) in enumerate(sorted(move_candidates, key=lambda item: item[0])[:2])
     ]
 
-    # Ground the top move in the actual weakest span when TRIBE gives us a trace.
+    # Legacy amplitude localization is a diagnostic, not a mandatory repair.
     localization = localize_pitch_segments(message, fmri_summary)
     if localization and top_moves:
         weak = (localization.get("weakest") or {}).get("text", "").strip()
         if weak:
             anchor = (
-                f' En zayıf tahmin edilen bölüm şu civarda: "{weak}". Önce burayı yeniden yaz.'
+                f' Eski mutlak yanıt göstergesindeki düşük bölüm şu civarda: "{weak}"; yalnız anlamı da gerektiriyorsa düzenle.'
                 if turkish
-                else f' The weakest predicted span is around: "{weak}". Rewrite that first.'
+                else f' The legacy low-amplitude span is around: "{weak}"; edit it only if its meaning also needs repair.'
             )
             top_moves[0] = {**top_moves[0], "do": top_moves[0]["do"] + anchor}
 
@@ -1127,7 +1132,7 @@ def _normalise_context_fit(value: Any) -> dict[str, Any] | None:
     """Validate the LLM's semantic context-fit block defensively.
 
     These sub-scores are diagnostic context-fit evidence, not the headline
-    score; the headline stays anchored to the neural calibration band.
+    score; the headline uses the frozen shared neural/context utility.
     """
     if not isinstance(value, dict):
         return None
@@ -1634,7 +1639,7 @@ _JEV_STRATEGY_OPTIONS = {
     "repair": {
         "recipient": "Replace sender-centered hype with a reason suited to this recipient.",
         "opening": "Make the opening immediately relevant; retain supported strong details.",
-        "friction": "Simplify wording around the measured weak span; preserve the actual request.",
+        "friction": "Simplify wording where the actual request or supplied rationale is unclear; preserve the actual request.",
         "proof": "Remove unsupported promises; foreground only the provided factual evidence.",
         "cta": "Finish with one clear question about the actual requested activity/proposal.",
     },
@@ -1755,6 +1760,16 @@ def _refine_response_shape(measurement: dict) -> dict:
 
 
 def _refine_structural_hypothesis(baseline: dict) -> dict:
+    if "empirical_evidence" in baseline:
+        evidence = baseline.get("empirical_evidence") or {}
+        objective = shared_objective(evidence)
+        intervention = feature_opportunities(evidence)[0]
+        usable = objective["evidence_available"]
+        return {"version": "signed_cortical_intervention_hypothesis_v1", "objective": intervention["target_feature"] if usable else "context_only",
+                "instruction": intervention["operation"] if usable else "Neural guidance is unavailable; choose a fact-preserving contextual repair from the actual input.",
+                "baseline_features": evidence.get("features", {}) if usable else {}, "readout_status": objective["readout"]["status"],
+                "limits": evidence.get("limitations", []), "numerical_weight": objective["prediction_quality_weight"],
+                "assumption": "Signed cortical model-pattern intervention under the active readout; text points follow actual meaning/context. No absolute-amplitude weak span, measured attention or persuasion probability is inferred."}
     shape = _refine_response_shape(baseline)
     experiments = {
         "opening": "Move the real recipient-facing reason into the first words; test a more immediate opening.",
@@ -1776,19 +1791,30 @@ def _refine_structural_hypothesis(baseline: dict) -> dict:
 
 def _jev_response_measurement(measurement: dict) -> dict:
     # Hand-tuned affect/self-value scores have no ROI or outcome validation.
-    return {**{key: measurement[key] for key in (
+    compact = {**{key: measurement[key] for key in (
         "id", "message", "model_id", "mode", "voxel_count", "segments", "temporal_trace",
         "temporal_trace_basis", "text_feature_model", "expected_text_feature_model", "text_feature_compatible",
         "response_features",
         "alignment_status",
     ) if key in measurement}, "response_shape": _refine_response_shape(measurement),
             "signed_cortical_evidence": _compact_empirical_evidence(measurement.get("empirical_evidence"))}
+    if "empirical_evidence" in measurement:
+        for key in ("temporal_trace", "response_shape", "response_features"):
+            compact.pop(key, None)
+    return compact
 
 
 def _controlled_interventions(baseline):
     empirical = baseline.get("empirical_evidence") or {}
-    opportunities = feature_opportunities(empirical)
-    if not empirical.get("features"):
+    if "empirical_evidence" in baseline and not shared_objective(empirical)["evidence_available"]:
+        opportunities = [{"target_feature": None, "baseline_value": None, "readout_weight": 0,
+                          "objective_opportunity": 0, "evidence_basis": "unavailable", "expected_direction": "context_only",
+                          "operation": operation} for operation in (
+                              "Context only: connect the actual recipient need to the existing proposal, preserving all facts and scope.",
+                              "Context only: clarify the original request and its supplied reason in natural wording, preserving all facts and scope.")]
+    else:
+        opportunities = feature_opportunities(empirical)
+    if not empirical.get("features") and "empirical_evidence" not in baseline:
         opportunities.sort(key=lambda item: {"opening": 0, "continuity": 1}.get(item["target_feature"], 2))
     return [{"id": name, **opportunity,
              "held_constant": ["supported_facts", "intent", "recipient_preferences", "voice", "product_and_numeric_scope", "80–120%_source_length"]}
@@ -1801,7 +1827,8 @@ def _controlled_interventions(baseline):
 def plan_tribe_refinement(message: str, persona: str, platform: str, baseline: dict,
                           clarification_answers: list[dict] | None = None) -> dict:
     localized = (localize_pitch_segments(message, baseline)
-                 if baseline.get("temporal_trace_basis") == "synthetic_word_order"
+                 if "empirical_evidence" not in baseline
+                 and baseline.get("temporal_trace_basis") == "synthetic_word_order"
                  and _refine_response_shape(baseline)["usable"] else None)
     if localized:
         localized["response_drop"] = localized.pop("attention_cliff")
@@ -1923,8 +1950,13 @@ def _jev_refinement_reviews(message, persona, platform, measurements, strategy, 
 def _select_jev_refinement(acceptable: list[dict], baseline: dict, decision: dict, hypothesis: dict) -> tuple[dict, dict]:
     policy = {"basis": "shared_signed_cortical_context_objective", "version": baseline["empirical_objective"]["version"],
               "selection_score_basis": "same_policy_as_score_endpoint",
+              "context_tolerance": REFINE_CONTEXT_TOLERANCE,
+              "baseline_context_floor": baseline["semantic_score"] - REFINE_CONTEXT_TOLERANCE if baseline["eligible"] else None,
               "trace_preference_applied": False, "jev_preference_applied": False,
               "hypothesis": hypothesis, "limits": hypothesis["assumption"]}
+    if baseline["eligible"]:
+        acceptable = [row for row in acceptable if row["id"] == "original"
+                      or row["semantic_score"] >= policy["baseline_context_floor"]]
     if not acceptable:
         return baseline, {**policy, "reason": "no_eligible_draft_original_retained", "shortlist": []}
     context_best = max(acceptable, key=lambda row: row["semantic_score"])
@@ -2031,6 +2063,14 @@ def select_tribe_refinement(
         if baseline["empirical_objective"]["evidence_available"] and not comparison["available"]:
             row["eligible"] = False
             row["issues"] = [*row["issues"], "Candidate neural evidence is not comparable to the original."]
+        if (baseline["eligible"] and row["id"] != "original" and row["eligible"]
+                and row["semantic_score"] < baseline["semantic_score"] - REFINE_CONTEXT_TOLERANCE):
+            row["eligible"] = False
+            row["context_rejection"] = {"reason": "context_below_original_tolerance", "tolerance": REFINE_CONTEXT_TOLERANCE,
+                                        "original_context_score": baseline["semantic_score"], "candidate_context_score": row["semantic_score"]}
+            row["issues"] = [*row["issues"], ("Bağlam uyumu, uygun kaynak metinden 3 puandan fazla düşük."
+                                              if _looks_turkish(message + persona) else
+                                              "Context fit fell more than 3 points below the eligible original.")]
     acceptable = [item for item in evaluations if item["eligible"]]
     selected = max(acceptable, key=lambda item: item["selection_score"]) if acceptable else baseline
     if decision:
@@ -2118,7 +2158,8 @@ def refine_pitch_message(
             "relationship": choices["relationship"], "appeal": choices["angle"], "voice": choices["tone"],
             "candidate_roles": {name: actions[move] for name, move in brief["candidate_moves"].items()},
             "model_finding": {"objective": hypothesis["objective"],
-                "observed": {name: window[hypothesis["objective"]] for name, window in hypothesis["baseline_windows"].items()},
+                "observed": hypothesis["baseline_features"] if "baseline_features" in hypothesis else {
+                    name: window[hypothesis["objective"]] for name, window in hypothesis["baseline_windows"].items()},
                 "approximate_word_order_target": hypothesis.get("approximate_target", {}).get("text"),
                 "action": hypothesis["instruction"], "experimental": True},
             "signed_cortical_evidence": hypothesis.get("signed_cortical_evidence", {}),

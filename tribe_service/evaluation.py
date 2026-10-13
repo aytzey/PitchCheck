@@ -141,6 +141,21 @@ def _vector(features: dict) -> np.ndarray:
     return vector
 
 
+def cortical_diagnostic_score(feature: str, evidence: dict | None) -> float:
+    """Display a known feature domain; this never changes the frozen readout.
+
+    Continuity is in [-2, 0], unlike the signed contrasts in [-1, 1]. Missing
+    or numerically unusable evidence remains neutral, even if continuity is 0.
+    """
+    evidence = evidence or {}
+    value = evidence.get("features", {}).get(feature)
+    if (not evidence.get("available") or not evidence.get("quality_weight", 0)
+            or not isinstance(value, (int, float)) or not math.isfinite(value)):
+        return 50.0
+    score = 50 * (value + 2) if feature == "continuity" else 50 + 40 * value
+    return max(0.0, min(100.0, score))
+
+
 def load_readout(path: Path, signature: dict) -> dict:
     if path.stat().st_size > 100_000:
         raise ValueError("Readout artifact too large")

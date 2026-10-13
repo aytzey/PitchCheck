@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import copy
 import gc
 import importlib.util
 import json
@@ -22,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from tribe_service import native_core
+from tribe_service.evaluation import regional_evidence
 
 
 def _env_int(name: str, default: int, minimum: int) -> int:
@@ -545,6 +547,46 @@ TRIBE_HEMODYNAMIC_LAG_SECONDS = 5.0
 TRIBE_RESPONSE_KIND = "tribe_predicted_fmri_analogue"
 
 
+class PredictionArray(np.ndarray):
+    """Keep per-request scalar provenance while preserving the public ndarray API.
+
+    Views, indexing and numeric transformations discard attribution. Only an
+    explicit unchanged copy retains intervals; no model/segment objects survive.
+    """
+    def __new__(cls, values, metadata):
+        instance = np.asarray(values, dtype=np.float32).view(cls)
+        instance._prediction_metadata = copy.deepcopy(metadata)
+        return instance
+
+    def __array_finalize__(self, source):
+        self._prediction_metadata = {}
+
+    @property
+    def prediction_metadata(self):
+        return copy.deepcopy(self._prediction_metadata)
+
+    def copy(self, order="C"):
+        return PredictionArray(np.asarray(self).copy(order=order), self._prediction_metadata)
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        return np.asarray(value) if isinstance(value, np.ndarray) else value
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        inputs = tuple(np.asarray(item) if isinstance(item, PredictionArray) else item for item in inputs)
+        if "out" in kwargs:
+            for item in kwargs["out"]:
+                if isinstance(item, PredictionArray):
+                    item._prediction_metadata = {}
+            kwargs["out"] = tuple(np.asarray(item) if isinstance(item, PredictionArray) else item for item in kwargs["out"])
+        return getattr(ufunc, method)(*inputs, **kwargs)
+
+
+def _prediction_bytes(predictions):
+    metadata = getattr(predictions, "prediction_metadata", {})
+    return int(predictions.nbytes) + len(json.dumps(metadata, ensure_ascii=False).encode())
+
+
 def _round_seconds(value: float) -> float:
     return round(value, 3)
 
@@ -666,11 +708,13 @@ def _store_prediction(message: str, predictions: np.ndarray) -> None:
     if TRIBE_PREDICTION_CACHE_SIZE <= 0:
         return
     key = _prediction_cache_key(message)
-    prediction = np.asarray(predictions, dtype=np.float32).copy()
-    if TRIBE_PREDICTION_CACHE_MAX_BYTES and prediction.nbytes > TRIBE_PREDICTION_CACHE_MAX_BYTES:
+    prediction = (predictions.copy() if isinstance(predictions, PredictionArray)
+                  else np.asarray(predictions, dtype=np.float32).copy())
+    entry_bytes = _prediction_bytes(prediction)
+    if TRIBE_PREDICTION_CACHE_MAX_BYTES and entry_bytes > TRIBE_PREDICTION_CACHE_MAX_BYTES:
         LOGGER.info(
             "Skipping prediction cache entry because it is larger than cache budget: bytes=%s budget=%s",
-            prediction.nbytes,
+            entry_bytes,
             TRIBE_PREDICTION_CACHE_MAX_BYTES,
         )
         return
@@ -678,9 +722,9 @@ def _store_prediction(message: str, predictions: np.ndarray) -> None:
     with _prediction_cache_lock:
         previous = _prediction_cache.pop(key, None)
         if previous is not None:
-            _prediction_cache_bytes = max(0, _prediction_cache_bytes - int(previous.nbytes))
+            _prediction_cache_bytes = max(0, _prediction_cache_bytes - _prediction_bytes(previous))
         _prediction_cache[key] = prediction
-        _prediction_cache_bytes += int(prediction.nbytes)
+        _prediction_cache_bytes += entry_bytes
         _prediction_cache.move_to_end(key)
         while (
             len(_prediction_cache) > TRIBE_PREDICTION_CACHE_SIZE
@@ -690,7 +734,7 @@ def _store_prediction(message: str, predictions: np.ndarray) -> None:
             )
         ):
             _, evicted = _prediction_cache.popitem(last=False)
-            _prediction_cache_bytes = max(0, _prediction_cache_bytes - int(evicted.nbytes))
+            _prediction_cache_bytes = max(0, _prediction_cache_bytes - _prediction_bytes(evicted))
 
 
 def _clear_prediction_cache() -> None:
@@ -950,6 +994,48 @@ def build_direct_text_events(text: str) -> pd.DataFrame:
     return events
 
 
+def _prediction_metadata(message, events, segments, shape):
+    metadata = {"prediction_shape": list(shape), "alignment_status": "model_segments_unavailable",
+                "segment_alignment": [], "hemodynamic_lag_already_compensated": True,
+                "runtime_provenance": {**dict(_loaded_runtime_config), "model_id": TRIBE_MODEL_ID,
+                                       "text_input_mode": TRIBE_TEXT_INPUT_MODE,
+                                       "mode": "mock" if TRIBE_ALLOW_MOCK else "model"},
+                **_timing_metadata_for_input_mode(TRIBE_TEXT_INPUT_MODE)}
+    if len(shape) != 2 or not isinstance(segments, (list, tuple)) or len(segments) != shape[0]:
+        return metadata
+    words = []
+    if isinstance(events, pd.DataFrame) and "type" in events:
+        for row in events.loc[events["type"] == "Word"].to_dict("records"):
+            try:
+                start, duration = float(row["start"]), float(row["duration"])
+                char = int(row["sentence_char"])
+                token = str(row["text"])
+                if (not np.isfinite([start, duration]).all() or duration < 0 or char < 0
+                        or (TRIBE_TEXT_INPUT_MODE != "direct" and row.get("sentence") != message)
+                        or message[char:char + len(token)] != token):
+                    continue
+                words.append((start, start + duration, char, char + len(token), str(row.get("timeline", "default"))))
+            except (ValueError, TypeError, KeyError, OverflowError):
+                continue
+    intervals = []
+    for segment in segments:
+        try:
+            start, duration = float(segment.start), float(segment.duration)
+            timeline = str(segment.timeline)
+            if not np.isfinite([start, duration]).all() or duration <= 0:
+                return metadata
+        except (ValueError, TypeError, AttributeError):
+            return metadata
+        stop = start + duration
+        overlapping = [word for word in words if word[4] == timeline and word[0] < stop - 1e-8 and word[1] > start + 1e-8]
+        interval = {"start_seconds": start, "stop_seconds": stop, "timeline": timeline}
+        if overlapping:
+            interval.update(start_char=min(word[2] for word in overlapping), stop_char=max(word[3] for word in overlapping))
+        intervals.append(interval)
+    metadata.update(segment_alignment=intervals, alignment_status="model_segment_event_overlap" if words else "model_intervals_only")
+    return metadata
+
+
 def _score_text_once(message: str, *, retry_index: int) -> tuple[np.ndarray, dict[str, Any]]:
     """Run TRIBE text scoring and return raw prediction matrix."""
     total_start = time.perf_counter()
@@ -997,6 +1083,8 @@ def _score_text_once(message: str, *, retry_index: int) -> tuple[np.ndarray, dic
         # model.predict returns (predictions, segments) tuple for real model
         predictions = result[0] if isinstance(result, tuple) else result
         predictions = np.asarray(predictions, dtype=np.float32)
+        predictions = PredictionArray(predictions, _prediction_metadata(
+            message, events, result[1] if isinstance(result, tuple) and len(result) > 1 else None, predictions.shape))
         metrics = {
             "ok": True,
             "scored_at": _now_iso(),
@@ -1301,6 +1389,9 @@ def summarize_fmri_output(
     *,
     text_input_mode: str | None = None,
 ) -> dict[str, Any]:
+    metadata = getattr(predictions, "prediction_metadata", {})
+    original = np.asarray(predictions)
+    prediction_finite = bool(np.isfinite(original).all())
     predictions = _coerce_prediction_matrix(predictions)
     mode = text_input_mode or TRIBE_TEXT_INPUT_MODE
     try:
@@ -1309,11 +1400,25 @@ def summarize_fmri_output(
         LOGGER.warning("Rust fMRI summary failed; using Python fallback: %s", exc)
         native_summary = None
     if native_summary is not None:
-        return {**native_summary, **_text_feature_metadata()}
-    return _summarize_fmri_output_from_matrix(
-        predictions,
-        text_input_mode=text_input_mode,
-    )
+        summary = {**native_summary, **_text_feature_metadata()}
+    else:
+        summary = _summarize_fmri_output_from_matrix(predictions, text_input_mode=text_input_mode)
+    return _add_empirical_summary(summary, original, metadata, prediction_finite)
+
+
+def _add_empirical_summary(summary, original, metadata, prediction_finite=True):
+    if metadata and metadata.get("prediction_shape") != list(original.shape):
+        metadata = {}
+    runtime = metadata.get("runtime_provenance", {**dict(_loaded_runtime_config), "model_id": TRIBE_MODEL_ID,
+                                                "text_input_mode": TRIBE_TEXT_INPUT_MODE,
+                                                "mode": "mock" if TRIBE_ALLOW_MOCK else "model"})
+    summary.update(metadata)
+    if metadata:
+        encoder = runtime.get("text_model")
+        summary.update(text_feature_model=encoder, expected_text_feature_model=TRIBE_CHECKPOINT_TEXT_MODEL,
+                       text_feature_compatible=encoder == TRIBE_CHECKPOINT_TEXT_MODEL)
+    summary["empirical_evidence"] = regional_evidence(original, runtime, prediction_finite=prediction_finite)
+    return summary
 
 
 # ── Persuasion signal derivation ──
@@ -1456,6 +1561,9 @@ def analyze_predictions(
     matrix.  The Python fallback keeps the same behavior for development,
     tests, and deployments where the optional native module is not installed.
     """
+    metadata = getattr(predictions, "prediction_metadata", {})
+    original = np.asarray(predictions)
+    prediction_finite = bool(np.isfinite(original).all())
     matrix = _coerce_prediction_matrix(predictions)
     mode = text_input_mode or TRIBE_TEXT_INPUT_MODE
     try:
@@ -1465,7 +1573,7 @@ def analyze_predictions(
         native_analysis = None
     if native_analysis is not None:
         raw_features, fmri_summary, neural_signals = native_analysis
-        return raw_features, {**fmri_summary, **_text_feature_metadata()}, neural_signals
+        return raw_features, _add_empirical_summary({**fmri_summary, **_text_feature_metadata()}, original, metadata, prediction_finite), neural_signals
 
     raw_features = _extract_features_from_matrix(matrix)
     fmri_summary = _summarize_fmri_output_from_matrix(
@@ -1473,4 +1581,4 @@ def analyze_predictions(
         text_input_mode=mode,
     )
     neural_signals = _derive_persuasion_signals_from_features(raw_features)
-    return raw_features, fmri_summary, neural_signals
+    return raw_features, _add_empirical_summary(fmri_summary, original, metadata, prediction_finite), neural_signals

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from typing import Any
+from tribe_service.evaluation import feature_opportunities
 
 
 def _safe_score(axes: dict[str, dict[str, Any]], key: str, default: float = 50.0) -> float:
@@ -79,7 +80,12 @@ def localize_pitch_segments(
     n = len(trace)
     if n < 3:
         return None
-    excerpts = _segment_excerpts(message, n)
+    intervals = (fmri_summary or {}).get("segment_alignment", [])
+    aligned = (len(intervals) == n and all(isinstance(row, dict)
+               and isinstance(row.get("start_char"), int) and isinstance(row.get("stop_char"), int)
+               and 0 <= row["start_char"] <= row["stop_char"] <= len(message) for row in intervals))
+    excerpts = ([message[row["start_char"]:row["stop_char"]][:130] for row in intervals]
+                if aligned else _segment_excerpts(message, n))
     if len(excerpts) != n:
         return None
 
@@ -87,10 +93,13 @@ def localize_pitch_segments(
         return {
             "segment": index + 1,
             "of": n,
-            "position_pct": round(100.0 * index / max(n - 1, 1)),
+            "position_pct": (round(100.0 * intervals[index]["start_char"] / max(len(message), 1))
+                             if aligned else round(100.0 * index / max(n - 1, 1))),
             "value": round(trace[index], 4),
             "percentile": _percentile_rank(trace, trace[index]),
             "text": excerpts[index],
+            **({key: intervals[index][key] for key in ("start_seconds", "stop_seconds", "start_char", "stop_char")}
+               if aligned else {}),
         }
 
     peak_idx = max(range(n), key=lambda i: trace[i])
@@ -122,7 +131,9 @@ def localize_pitch_segments(
         "peak": at(peak_idx),
         "weakest": at(weak_idx),
         "attention_cliff": cliff,
-        "basis": "deterministic_tribe_trace_localization_v1",
+        "basis": "model_segment_event_overlap_v2" if aligned else "deterministic_tribe_trace_localization_v1",
+        "alignment_status": "model_segment_event_overlap" if aligned else "approximate_proportional_legacy",
+        "timing_basis": (fmri_summary or {}).get("temporal_trace_basis", "unknown"),
     }
 
 
@@ -352,6 +363,23 @@ def build_tribe_synthesis(
     same TRIBE-grounded analysis appears in the prompt, the report, and the
     refine brief.
     """
-    synthesis = synthesize_research_findings(neuro_axes, fmri_summary, raw_features)
+    if any(item.get("basis") == "signed_cortical_patterns_v1" for item in neuro_axes.values()):
+        empirical = (fmri_summary or {}).get("empirical_evidence", {}) or {}
+        features = empirical.get("features", {})
+        opportunities = feature_opportunities(empirical)
+        synthesis = {"items": [{"key": item["target_feature"], "kind": "model_pattern_hypothesis", "label": item["target_feature"].replace("_", " "),
+                                 "score": round(50 + 25 * max(-2, min(2, features[item["target_feature"]])), 1),
+                                 "implication": "Observed signed model-network pattern; its usefulness for message outcomes requires independent testing.",
+                                 "lever": item["operation"], "expected_direction": item["expected_direction"],
+                                 "readout_weight": item["readout_weight"], "objective_opportunity": item["objective_opportunity"],
+                                 "citation": "Scholz, Chan & Falk et al. 2025 (measured fMRI research prior)",
+                                 "source_keys": ["scholz_chan_falk_2025_mega_analysis"],
+                                 "observed_value": features[item["target_feature"]]}
+                                for item in opportunities[:3] if item["target_feature"] in features],
+                     "temporal_archetype": None, "route_hint": "signed_cortical_hypothesis",
+                     "basis": "signed_cortical_patterns_v1",
+                     "limits": "Coarse cortical networks do not identify measured reward/mentalizing systems. Transferring the 16-study research to predicted TRIBE responses is a hypothesis."}
+    else:
+        synthesis = synthesize_research_findings(neuro_axes, fmri_summary, raw_features)
     synthesis["localization"] = localize_pitch_segments(message, fmri_summary)
     return synthesis

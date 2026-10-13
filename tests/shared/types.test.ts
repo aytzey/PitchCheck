@@ -3,6 +3,40 @@ import { isPitchScoreReport, normalizePitchScoreReport, platformValues } from "@
 import { BREAKDOWN_KEYS, NEURAL_SIGNAL_KEYS, PLATFORMS } from "@/shared/constants";
 
 describe("shared/types", () => {
+  it("preserves signed cortical evidence, precise objective and model intervals", () => {
+    const report = normalizePitchScoreReport({
+      persuasion_score: 63, breakdown: [], neural_signals: [], strengths: [], risks: [],
+      fmri_output: { segments: 3, voxel_count: 20484, global_mean_abs: .2, global_peak_abs: .7,
+        temporal_trace: [.1, .2, .3], temporal_peaks: [.2, .3, .4], top_voxel_indices: [], top_voxel_values: [],
+        alignment_status: "model_segment_event_overlap", hemodynamic_lag_already_compensated: true,
+        segment_alignment: [{ start_seconds: .8, stop_seconds: 2, timeline: "default", start_char: 12, stop_char: 30 }],
+        empirical_evidence: { available: true, feature_version: "signed_cortical_patterns_v1", quality_weight: 1,
+          features: { default_contrast: -.372123 }, compatibility: { model_id: "facebook/tribev2", text_model: "canonical", text_batch_size: "1" },
+          atlas: { asset_sha256: "pinned", vertex_order: "left_then_right_fsaverage5" }, limitations: [],
+          regions: [{ hemisphere: "left", network: "default", vertex_count: 2000, signed_mean: -.15, signed_median: -.1,
+            relative_contrast: -.37, temporal_trace: [-.1, .2], trace_bin_ranges: [[0, 2], [2, 3]] }] } },
+      robustness: { final_score: 63, neural_score: 65, empirical_objective: { version: "context_cortical_utility_v1",
+        final_score: 63.372123, neural_score: 65.372123, context_score: 60.372123, context_weight: .4, context_contribution: -2,
+        evidence_available: true, prediction_quality_weight: 1, neural_components: { default_contrast: -.1116369 },
+        feature_weights: { default_contrast: .3 }, readout: { status: "untrained_research_hypothesis", label_sources: [] } } },
+    });
+    expect(report?.fmri_output?.empirical_evidence?.features.default_contrast).toBe(-.372123);
+    expect(report?.fmri_output?.empirical_evidence?.regions[0].signed_mean).toBe(-.15);
+    expect(report?.fmri_output?.empirical_evidence?.regions[0].trace_bin_ranges).toEqual([[0, 2], [2, 3]]);
+    expect(report?.fmri_output?.segment_alignment?.[0]).toEqual({ start_seconds: .8, stop_seconds: 2, timeline: "default", start_char: 12, stop_char: 30 });
+    expect(report?.robustness?.empirical_objective?.final_score).toBe(63.372123);
+    expect(report?.robustness?.empirical_objective?.context_score).toBe(60.372123);
+    expect(report?.robustness?.empirical_objective?.readout.status).toBe("untrained_research_hypothesis");
+  });
+
+  it("drops malformed signed region values and model intervals", () => {
+    const report = normalizePitchScoreReport({ persuasion_score: 50, breakdown: [], neural_signals: [], strengths: [], risks: [],
+      fmri_output: { segments: 2, voxel_count: 20484, global_mean_abs: .2, global_peak_abs: .7,
+        empirical_evidence: { available: false, regions: [{ hemisphere: "left", signed_mean: Infinity }] },
+        segment_alignment: [{ start_seconds: 2, stop_seconds: 1 }, { start_seconds: NaN, stop_seconds: 3 }] } });
+    expect(report?.fmri_output?.empirical_evidence?.regions).toEqual([]);
+    expect(report?.fmri_output?.segment_alignment).toEqual([]);
+  });
   it("platformValues has 6 entries", () => {
     expect(platformValues).toHaveLength(6);
     expect(platformValues).toContain("email");

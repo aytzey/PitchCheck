@@ -523,8 +523,8 @@ def _measure_refine_candidates(message: str, candidates: list[str], persona: str
             "id": "original" if index == 0 else f"c{index}", "message": text,
             "model_id": TRIBE_MODEL_ID, "mode": "mock" if TRIBE_ALLOW_MOCK else "model",
             "neural_score": round(evidence_score_from_analysis(signals, evidence), 3),
-            "quality_weight": calibration_quality_weight(evidence),
-            "neural_signals": signals, "neuro_axes": neuro_axes_from_analysis(signals),
+            "quality_weight": float((fmri.get("empirical_evidence") or {}).get("quality_weight", 0)),
+            "neural_signals": signals, "neuro_axes": neuro_axes_from_analysis(signals, evidence),
             "voxel_count": fmri["voxel_count"], "segments": fmri["segments"],
             "temporal_trace": fmri.get("temporal_trace", []),
             "temporal_trace_basis": fmri.get("temporal_trace_basis", "unknown"),
@@ -534,6 +534,10 @@ def _measure_refine_candidates(message: str, candidates: list[str], persona: str
             "response_features": {key: raw[key] for key in (
                 "global_mean_abs", "global_peak_abs", "focus_ratio", "spatial_spread", "sustain_ratio", "arc_ratio",
             ) if key in raw},
+            "empirical_evidence": fmri.get("empirical_evidence"),
+            "segment_alignment": fmri.get("segment_alignment", []),
+            "alignment_status": fmri.get("alignment_status", "model_segments_unavailable"),
+            "runtime_provenance": fmri.get("runtime_provenance", {}),
         })
     return measurements
 

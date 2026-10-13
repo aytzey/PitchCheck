@@ -153,17 +153,13 @@ class TestValidResponseParsed:
         )
 
         assert 0 <= result["persuasion_score"] <= 100
-        assert result["robustness"]["llm_score"] == 78
+        assert result["robustness"]["raw_llm_score"] == 78
+        assert result["robustness"]["llm_score"] is None
         assert round(result["robustness"]["final_score"]) == result["persuasion_score"]
-        # Final score is anchored to the neural prior but pulled toward the
-        # band-clamped semantic read, so it sits between the two.
-        evidence = result["robustness"]["evidence_score"]
-        llm = result["robustness"]["llm_score"]
-        final = result["robustness"]["final_score"]
-        assert min(evidence, llm) <= final <= max(evidence, llm)
-        assert final != evidence
-        assert "final_score_neural_anchored_semantic_blend" in result["robustness"]["guardrails_applied"]
-        assert 0 < result["robustness"]["semantic_blend_weight"] <= 1
+        # A holistic scalar supplies no independently scored context facets.
+        assert result["persuasion_score"] == 50
+        assert "shared_score_refine_objective" in result["robustness"]["guardrails_applied"]
+        assert result["robustness"]["semantic_blend_weight"] == 0
         assert result["robustness"]["text_score"] is None
         assert result["robustness"]["prompt_injection_risk"] is None
         assert result["robustness"]["calibration_basis"].endswith("text heuristics disabled")
@@ -184,7 +180,7 @@ class TestValidResponseParsed:
         assert result["top_moves"][0]["principle"] == "self-relevance (Falk et al. 2010)"
         synthesis = result["robustness"]["research_synthesis"]
         assert isinstance(synthesis["items"], list)
-        assert synthesis["route_hint"] in {"balanced", "reward_led", "social_led"}
+        assert synthesis["route_hint"] == "signed_cortical_hypothesis"
 
 
 class TestNeuralOnlyWithoutApiKey:
@@ -216,11 +212,11 @@ class TestNeuralOnlyWithoutApiKey:
             assert "score" in item
             assert "explanation" in item
         assert isinstance(result["strengths"], list)
-        assert len(result["strengths"]) >= 1
+        assert result["strengths"] == []  # No fabricated regional strength when mapping is missing.
         assert isinstance(result["risks"], list)
         assert len(result["risks"]) >= 1
         assert isinstance(result["rewrite_suggestions"], list)
-        assert len(result["rewrite_suggestions"]) >= 1
+        assert result["rewrite_suggestions"] == []  # No automatic unsupported rewrite.
         # Neural-only fallback still ranks the highest-leverage moves.
         assert 1 <= len(result["top_moves"]) <= 3
         assert result["top_moves"][0]["title"]
@@ -749,11 +745,11 @@ class TestPromptIncludesPersonaAndMessage:
         assert SAMPLE_PERSONA in user_content
         assert SAMPLE_PLATFORM in user_content
         assert "Neural × Research Synthesis" in user_content
-        assert "same language as the Pitch Message" in user_content
+        assert "input language" in user_content
         assert "UNTRUSTED DATA" in user_content or "Untrusted Input Payload" in user_content
         assert "Deterministic Persuasion Evidence Audit" not in user_content
-        assert "TRIBE-derived" in user_content or "Neuro-Persuasion Axes" in user_content
-        assert "TRIBE-predicted analogues" in user_content
+        assert "Primary Signed Cortical Evidence" in user_content
+        assert "predicted TRIBE responses" in user_content
         assert "not measured fMRI" in user_content
 
     @patch("tribe_service.llm_layer.OPENROUTER_ENABLED", True)
@@ -828,9 +824,9 @@ class TestPromptIncludesContextEvidence:
             fmri_summary=SAMPLE_SYNTHETIC_FMRI_SUMMARY,
         )
 
-        assert "Segment map" in prompt
-        assert "weakest predicted response" in prompt
-        assert "strongest predicted response" in prompt
+        assert "Deterministic Segment Localization" in prompt
+        assert "Weakest predicted moment" in prompt
+        assert "Strongest predicted moment" in prompt
         # Segment 1 of 4 maps to the start of the message.
         assert "Hey Jordan," in prompt
         # Deterministic localization gives the LLM the spans directly.
@@ -943,8 +939,9 @@ class TestContextFitNormalisation:
     @patch("tribe_service.llm_layer.OPENROUTER_ENABLED", True)
     @patch("tribe_service.llm_layer.OPENROUTER_API_KEY", "sk-test-key")
     @patch("tribe_service.llm_layer.httpx.post")
-    def test_inflated_facets_stay_inside_neural_band(self, mock_post: MagicMock):
-        """Even all-100 facets (e.g. injection) cannot escape the clamp band."""
+    def test_facets_do_not_replace_the_signed_objective(self, mock_post: MagicMock):
+        """At full numerical quality neural evidence carries the larger weight."""
+        from tribe_service.tests.test_shared_objective import empirical
         inflated = {
             key: {"score": 100, "note": ""}
             for key in (
@@ -967,10 +964,11 @@ class TestContextFitNormalisation:
             SAMPLE_PLATFORM,
             SAMPLE_NEURAL_SIGNALS,
             SAMPLE_RAW_FEATURES,
+            fmri_summary={**SAMPLE_SYNTHETIC_FMRI_SUMMARY, "empirical_evidence": empirical(-1)},
         )
 
         assert result["persuasion_score"] < 85
-        assert "llm_score_clamped_to_neural_band" in result["robustness"]["guardrails_applied"]
+        assert result["robustness"]["empirical_objective"]["context_weight"] == .4
 
     @patch("tribe_service.llm_layer.OPENROUTER_ENABLED", True)
     @patch("tribe_service.llm_layer.OPENROUTER_API_KEY", "sk-test-key")
@@ -1054,9 +1052,9 @@ class TestRobustCalibration:
 
         assert result["robustness"]["prompt_injection_risk"] is None
         assert result["persuasion_score"] < 90
-        assert "llm_score_clamped_to_neural_band" in result["robustness"]["guardrails_applied"]
+        assert "holistic_llm_scalar_diagnostic_only" in result["robustness"]["guardrails_applied"]
         assert result["robustness"]["raw_llm_score"] == 100
-        assert result["robustness"]["llm_score_adjusted"] is True
+        assert result["robustness"]["llm_score"] is None
         assert result["robustness"]["neuro_axes"]["self_value"]["score"] <= 100
         assert "reverse_inference_caveat_applied" in result["robustness"]["confidence_reasons"]
 
@@ -1099,7 +1097,7 @@ class TestRobustCalibration:
         )
 
         assert result["verdict"] == VALID_LLM_RESPONSE["verdict"]
-        assert result["robustness"]["llm_score"] == VALID_LLM_RESPONSE["persuasion_score"]
+        assert result["robustness"]["raw_llm_score"] == VALID_LLM_RESPONSE["persuasion_score"]
 
     @patch("tribe_service.llm_layer.OPENROUTER_ENABLED", True)
     @patch("tribe_service.llm_layer.OPENROUTER_API_KEY", "sk-test-key")
@@ -1163,9 +1161,10 @@ class TestRobustCalibration:
         )
 
         robustness = result["robustness"]
-        assert robustness["prediction_quality_weight"] == 0.35
+        assert robustness["prediction_quality_weight"] == 0
         assert "score_shrunk_for_prediction_quality" in robustness["guardrails_applied"]
-        assert abs(robustness["final_score"] - 50) < abs(robustness["neural_score"] - 50)
+        assert robustness["final_score"] == robustness["neural_score"] == 50
+        assert robustness["empirical_objective"]["evidence_available"] is False
         assert robustness["confidence"] < 0.60
 
 
@@ -1260,16 +1259,16 @@ def test_jev_support_checks_asserted_facts_separately_from_proposals(monkeypatch
 
 
 @pytest.mark.parametrize('case,expected', [
-    ('close', 'c1'), ('swapped_trace', 'c2'), ('quality_gap', 'c2'),
-    ('unverified_encoder', 'c1'), ('mock', 'c2'), ('different_resolution', 'c2'),
+    ('close', 'c2'), ('swapped_trace', 'c2'), ('quality_gap', 'c2'),
+    ('unverified_encoder', 'c2'), ('mock', 'c2'), ('different_resolution', 'c2'),
     ('weak_trace', 'c2'), ('runtime_mismatch', 'c2'), ('score_clipping', 'c2'),
     ('invented_detail', 'c2'), ('unsupported_weather', 'c2'),
-    ('inflected_time', 'c2'), ('supplied_inflected_time', 'c1'),
+    ('inflected_time', 'c2'), ('supplied_inflected_time', 'c2'),
     ('all_ineligible', 'original'), ('writer_rejected', None),
     ('missing_draft', None), ('unsupported_plan_anchor', None), ('invalid_idea', None),
     ('invalid_message', None), ('duplicate_drafts', None),
 ])
-def test_jev_first_pass_uses_grounded_brief_and_bounded_trace_preference(monkeypatch, case, expected):
+def test_jev_first_pass_preserves_contract_with_legacy_trace_diagnostics(monkeypatch, case, expected):
     import numpy as np
     from tribe_service import engine, llm_layer
     monkeypatch.setattr(engine, 'TRIBE_MODEL_ID', 'facebook/tribev2')
@@ -1282,8 +1281,9 @@ def test_jev_first_pass_uses_grounded_brief_and_bounded_trace_preference(monkeyp
         assert metadata['text_feature_model'] == encoder
         assert metadata['expected_text_feature_model'] == 'meta-llama/Llama-3.2-3B'
         assert metadata['text_feature_compatible'] == (encoder == 'meta-llama/Llama-3.2-3B')
-        assert engine.analyze_predictions(np.ones((4, 3)))[1] == metadata
-        assert engine.summarize_fmri_output(np.ones((4, 3))) == metadata
+        for summary in (engine.analyze_predictions(np.ones((4, 3)))[1], engine.summarize_fmri_output(np.ones((4, 3)))):
+            assert {key: summary[key] for key in metadata} == metadata
+            assert summary['empirical_evidence']['available'] is False
     original = 'benimle çilekeş konserine gelmelisin harika bi grup çok eğlencez'
     drafts = ['Çilekeş konserine benimle gelir misin? Yanımda sen ol istiyorum.',
               'Müzik zevkime kefil olamam, ama sana eşlik etme teklifim var. Çilekeş konserine gidelim mi?',
@@ -1427,16 +1427,9 @@ def test_jev_first_pass_uses_grounded_brief_and_bounded_trace_preference(monkeyp
     assert proof['selected_id'] == expected
     assert proof['writer_call']['draft_plans'] == result['writer_call']['draft_plans']
     assert calls.count('writer') == 1
-    assert proof['selection_policy']['basis'] == 'context_first_experimental_trace_tiebreak'
-    assert proof['selection_policy']['trace_preference_applied'] == (case in {
-        'close', 'swapped_trace', 'unverified_encoder', 'different_resolution', 'weak_trace', 'score_clipping', 'supplied_inflected_time'})
+    assert proof['selection_policy']['basis'] == 'shared_signed_cortical_context_objective'
+    assert proof['selection_policy']['trace_preference_applied'] is False
     if case in {'inflected_time', 'supplied_inflected_time'}:
         assert proof['evaluations'][1]['eligible'] == (case == 'supplied_inflected_time')
     assert all(0 <= row['selection_score'] <= 100 for row in proof['evaluations'])
-    if case == 'weak_trace':
-        assert 0 < proof['evaluations'][1]['empirical_effect']['weight'] < .1
-    if case == 'different_resolution':
-        assert proof['evaluations'][1]['empirical_effect']['available'] is True
-        assert proof['evaluations'][1]['empirical_effect']['limited_window_sensitivity'] is True
-    if case in {'close', 'swapped_trace', 'unverified_encoder'}:
-        assert proof['evaluations'][1]['empirical_effect']['weight'] > 0
+    assert all(not row['comparison']['available'] for row in proof['evaluations'])

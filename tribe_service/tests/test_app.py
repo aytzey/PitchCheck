@@ -55,7 +55,8 @@ class TestScore:
         assert isinstance(report["persuasion_evidence"], dict)
         assert isinstance(report["robustness"], dict)
         assert 0 <= report["robustness"]["confidence"] <= 1
-        assert 0 < report["robustness"]["prediction_quality_weight"] <= 1
+        assert report["robustness"]["prediction_quality_weight"] == 0
+        assert report["fmri_output"]["empirical_evidence"]["available"] is False
         assert isinstance(report["robustness"]["neuro_axes"], dict)
         assert "self_value" in report["robustness"]["neuro_axes"]
         assert isinstance(report["robustness"]["scientific_caveats"], list)
@@ -354,11 +355,18 @@ class TestScore:
             return scores[text]
 
         def fake_analysis(value, **kwargs):
+            import numpy as np
+            from tribe_service import evaluation
+            labels, _ = evaluation.load_atlas()
+            matrix = np.full((4, 20484), -.25, dtype=np.float32)
+            matrix[:, labels == 7] = value / 100
+            matrix[:, labels == 5] = .4
+            empirical = evaluation.regional_evidence(matrix, {"model_id": "facebook/tribev2", "mode": "model"})
             signals = {key: value for key in service_app.PERSUASION_SIGNAL_LABELS}
             signals["cognitive_friction"] = 100 - value
             return ({"mean_abs": .25, "peak_abs": .6, "temporal_std": .08,
                      "spatial_spread": .07, "focus_ratio": .35, "sustain_ratio": .6},
-                    {"segments": 4, "voxel_count": 20484, "temporal_trace": [.12, .31, .28, .18]}, signals)
+                    {"segments": 4, "voxel_count": 20484, "temporal_trace": [.12, .31, .28, .18], "empirical_evidence": empirical}, signals)
 
         def fake_refine_pitch_message(**kwargs):
             assert kwargs["suggestions"] == ["Make the CTA easier"]

@@ -93,6 +93,10 @@ export interface SegmentLocation {
   value: number;
   percentile: number;
   text: string;
+  start_seconds?: number;
+  stop_seconds?: number;
+  start_char?: number;
+  stop_char?: number;
 }
 
 export interface SegmentLocalization {
@@ -108,6 +112,8 @@ export interface SegmentLocalization {
     to: SegmentLocation;
   } | null;
   basis?: string;
+  alignment_status?: string;
+  timing_basis?: string;
 }
 
 export interface ResearchSynthesis {
@@ -150,6 +156,56 @@ export interface RobustnessReport {
   confidence_reasons?: string[];
   scientific_caveats?: string[];
   calibration_basis: string;
+  empirical_objective?: EmpiricalObjective | null;
+}
+
+export interface CorticalRegionSummary {
+  hemisphere: "left" | "right";
+  network: string;
+  vertex_count: number;
+  signed_mean: number;
+  signed_median: number;
+  relative_contrast: number;
+  temporal_trace: number[];
+  trace_bin_ranges: number[][];
+}
+
+export interface EmpiricalEvidence {
+  available: boolean;
+  feature_version: string;
+  features: Record<string, number>;
+  quality_weight: number;
+  regions: CorticalRegionSummary[];
+  atlas: Record<string, string | null>;
+  compatibility: Record<string, string | null>;
+  limitations: string[];
+  interpretation: string;
+}
+
+export interface EmpiricalObjective {
+  version: string;
+  final_score: number;
+  neural_score: number;
+  context_score: number | null;
+  context_weight: number;
+  context_contribution: number;
+  neural_components: Record<string, number>;
+  feature_weights: Record<string, number>;
+  prediction_quality_weight: number;
+  evidence_available: boolean;
+  compatibility: Record<string, string | null>;
+  atlas: Record<string, string | null>;
+  limitations: string[];
+  basis: string;
+  readout: { status: string; label_sources: string[]; dataset_sha256?: string; artifact_rejected?: boolean; evaluation: Record<string, number> | null };
+}
+
+export interface ModelSegmentAlignment {
+  start_seconds: number;
+  stop_seconds: number;
+  timeline: string;
+  start_char?: number;
+  stop_char?: number;
 }
 
 // One of the 1-3 highest-leverage changes, ranked by expected impact
@@ -214,6 +270,10 @@ export interface FmriOutput {
   temporal_trace_basis?: "real_time_seconds" | "synthetic_word_order";
   temporal_segment_label?: string;
   temporal_trace_note?: string;
+  empirical_evidence?: EmpiricalEvidence | null;
+  segment_alignment?: ModelSegmentAlignment[];
+  alignment_status?: string;
+  hemodynamic_lag_already_compensated?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -395,6 +455,59 @@ function normalizeNumberRecord(value: unknown) {
   return result;
 }
 
+function normalizeProvenance(value: unknown): Record<string, string | null> {
+  if (!isRecord(value)) return {};
+  const result: Record<string, string | null> = {};
+  for (const key of ["model_id", "text_model", "input_mode", "model_device", "text_device", "text_batch_size", "cortical_mesh", "vertex_order", "atlas_sha256", "feature_version", "atlas_id", "asset_sha256", "source_commit"]) {
+    if (value[key] === null) result[key] = null;
+    else if (typeof value[key] === "string") result[key] = normalizeOptionalText(value[key], 160);
+  }
+  return result;
+}
+
+function normalizeEmpiricalEvidence(value: unknown): EmpiricalEvidence | null {
+  if (!isRecord(value)) return null;
+  return {
+    available: value.available === true,
+    feature_version: normalizeOptionalText(value.feature_version, 120),
+    features: normalizeNumberRecord(value.features),
+    quality_weight: normalizeUnit(value.quality_weight) ?? 0,
+    atlas: normalizeProvenance(value.atlas), compatibility: normalizeProvenance(value.compatibility),
+    limitations: normalizeStringArray(value.limitations),
+    interpretation: normalizeOptionalText(value.interpretation),
+    regions: normalizeItems(value.regions, 14, (item): CorticalRegionSummary | null => {
+      if (!isRecord(item) || (item.hemisphere !== "left" && item.hemisphere !== "right")) return null;
+      const mean = parseFiniteNumber(item.signed_mean), median = parseFiniteNumber(item.signed_median);
+      const contrast = parseFiniteNumber(item.relative_contrast), count = normalizeInteger(item.vertex_count);
+      if (mean === null || median === null || contrast === null || count === null) return null;
+      return { hemisphere: item.hemisphere, network: normalizeOptionalText(item.network, 80), vertex_count: count,
+        signed_mean: mean, signed_median: median, relative_contrast: contrast,
+        temporal_trace: normalizeNumberArray(item.temporal_trace, 64),
+        trace_bin_ranges: normalizeItems(item.trace_bin_ranges, 64, (range) => {
+          const pair = normalizeNumberArray(range, 2);
+          return pair.length === 2 && pair[0] >= 0 && pair[1] > pair[0] ? pair : null;
+        }) };
+    }),
+  };
+}
+
+function normalizeEmpiricalObjective(value: unknown): EmpiricalObjective | null {
+  if (!isRecord(value)) return null;
+  const readout = isRecord(value.readout) ? value.readout : {};
+  const context = parseFiniteNumber(value.context_score);
+  return { version: normalizeOptionalText(value.version, 120), final_score: clamp(parseFiniteNumber(value.final_score) ?? 50, 0, 100),
+    neural_score: clamp(parseFiniteNumber(value.neural_score) ?? 50, 0, 100), context_score: context === null ? null : clamp(context, 0, 100),
+    context_weight: normalizeUnit(value.context_weight) ?? 0, context_contribution: parseFiniteNumber(value.context_contribution) ?? 0,
+    neural_components: normalizeNumberRecord(value.neural_components), feature_weights: normalizeNumberRecord(value.feature_weights),
+    prediction_quality_weight: normalizeUnit(value.prediction_quality_weight) ?? 0, evidence_available: value.evidence_available === true,
+    atlas: normalizeProvenance(value.atlas), compatibility: normalizeProvenance(value.compatibility),
+    limitations: normalizeStringArray(value.limitations), basis: normalizeOptionalText(value.basis),
+    readout: { status: normalizeOptionalText(readout.status, 120), label_sources: normalizeStringArray(readout.label_sources),
+      dataset_sha256: normalizeOptionalText(readout.dataset_sha256, 64) || undefined,
+      artifact_rejected: readout.artifact_rejected === true,
+      evaluation: isRecord(readout.evaluation) ? normalizeNumberRecord(readout.evaluation) : null } };
+}
+
 function normalizeStringRecordArray(value: unknown) {
   if (!Array.isArray(value)) return undefined;
   const records: Array<Record<string, string>> = [];
@@ -548,6 +661,18 @@ function normalizeFmriOutput(value: unknown): FmriOutput | null {
     temporal_trace_basis: temporalTraceBasis,
     temporal_segment_label: normalizeOptionalText(value.temporal_segment_label, MAX_SHORT_TEXT_CHARS) || undefined,
     temporal_trace_note: normalizeOptionalText(value.temporal_trace_note, MAX_REPORT_TEXT_CHARS) || undefined,
+    empirical_evidence: normalizeEmpiricalEvidence(value.empirical_evidence),
+    alignment_status: normalizeOptionalText(value.alignment_status, 120) || undefined,
+    hemodynamic_lag_already_compensated: value.hemodynamic_lag_already_compensated === true,
+    segment_alignment: normalizeItems(value.segment_alignment, 4096, (item): ModelSegmentAlignment | null => {
+      if (!isRecord(item)) return null;
+      const start = parseFiniteNumber(item.start_seconds), stop = parseFiniteNumber(item.stop_seconds);
+      if (start === null || stop === null || stop <= start) return null;
+      const charStart = normalizeInteger(item.start_char), charStop = normalizeInteger(item.stop_char);
+      return { start_seconds: start, stop_seconds: stop, timeline: normalizeOptionalText(item.timeline, 80),
+        ...(charStart !== null && charStop !== null && charStart >= 0 && charStop >= charStart
+          ? { start_char: charStart, stop_char: charStop } : {}) };
+    }),
   };
 }
 
@@ -631,6 +756,7 @@ function normalizeRobustnessReport(value: unknown): RobustnessReport | null {
   report.research_synthesis = isRecord(value.research_synthesis)
     ? (value.research_synthesis as unknown as ResearchSynthesis)
     : null;
+  report.empirical_objective = normalizeEmpiricalObjective(value.empirical_objective);
   const confidenceReasons = normalizeStringArray(value.confidence_reasons);
   if (confidenceReasons.length) report.confidence_reasons = confidenceReasons;
   const scientificCaveats = normalizeStringArray(value.scientific_caveats);

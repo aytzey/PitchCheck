@@ -145,6 +145,11 @@ class FmriOutput(BaseModel):
     temporal_trace_basis: Literal["real_time_seconds", "synthetic_word_order"] = "real_time_seconds"
     temporal_segment_label: str = "second"
     temporal_trace_note: str = ""
+    empirical_evidence: dict[str, Any] | None = None
+    segment_alignment: list[dict[str, Any]] = Field(default_factory=list)
+    alignment_status: str = "model_segments_unavailable"
+    hemodynamic_lag_already_compensated: bool = True
+    runtime_provenance: dict[str, Any] | None = None
 
 class PitchScoreReport(BaseModel):
     persuasion_score: float = Field(..., ge=0, le=100)

@@ -344,7 +344,7 @@ class TestRefinePitchMessage:
         assert "Do not copy the source unchanged" in prompt
         if jev:
             assert "1–120 characters" in prompt and "1–200 characters" in prompt
-            assert "verbatim" in prompt
+            assert "exact substring" in prompt
         for shortening_rule in ("under 35 words", "1–2 sentences", "shortest natural version",
                                 "50-125 words", "under ~80 words", "extreme brevity"):
             assert shortening_rule not in prompt
@@ -508,7 +508,7 @@ class TestRefinePitchMessage:
         post.side_effect = httpx.ConnectError("private upstream content")
         with pytest.raises(PitchError) as exc:
             select_tribe_refinement(SAMPLE_MESSAGE, SAMPLE_PERSONA, SAMPLE_PLATFORM, [],
-                                   {"model": "test-refiner"}, [{"id": "original"}])
+                                   {"model": "test-refiner"}, [{"id": "original", "message": SAMPLE_MESSAGE}])
         assert exc.value.reason == "llm_unavailable"
         assert "private upstream content" not in caplog.text
 
@@ -516,9 +516,9 @@ class TestRefinePitchMessage:
     @patch("tribe_service.llm_layer.httpx.AsyncClient.post")
     def test_incomplete_critic_cannot_release_a_draft(self, post):
         post.return_value = _mock_openrouter_response(json.dumps(review_output([])))
+        rows = [{"id": "original", "message": SAMPLE_MESSAGE}, {"id": "c1", "message": "A candidate draft."}]
         with pytest.raises(PitchError) as exc:
-            select_tribe_refinement(SAMPLE_MESSAGE, SAMPLE_PERSONA, SAMPLE_PLATFORM, [],
-                                   {"model": "test-refiner"}, [{"id": "original"}, {"id": "c1"}])
+            select_tribe_refinement(SAMPLE_MESSAGE, SAMPLE_PERSONA, SAMPLE_PLATFORM, [], {"model": "test-refiner"}, rows)
         assert exc.value.reason == "llm_invalid_output"
         assert post.call_count == 2
 
@@ -714,12 +714,27 @@ class TestPromptIncludesPersonaAndMessage:
         assert SAMPLE_PERSONA in user_content
         assert SAMPLE_PLATFORM in user_content
         assert "Neural × Research Synthesis" in user_content
-        assert "input language" in user_content
+        assert "language of pitch_message" in user_content
         assert "UNTRUSTED DATA" in user_content or "Untrusted Input Payload" in user_content
         assert "Deterministic Persuasion Evidence Audit" not in user_content
         assert "Primary Signed Cortical Evidence" in user_content
         assert "predicted TRIBE responses" in user_content
         assert "not measured fMRI" in user_content
+
+    @pytest.mark.parametrize("message,persona,turkish", [
+        ("Bu taslağa göz atmak ister misin?", "A colleague", True),
+        ("Would you review this draft?", "Bir iş arkadaşı", False),
+    ])
+    def test_report_language_is_set_from_the_message(self, monkeypatch, message, persona, turkish):
+        from tribe_service import llm_layer
+
+        monkeypatch.setattr(llm_layer, "OPENROUTER_API_KEY", "test-key")
+        response = _mock_openrouter_response(json.dumps(VALID_LLM_RESPONSE))
+        with patch.object(httpx.AsyncClient, "post", return_value=response) as post:
+            interpret_persuasion(message, persona, "general", {})
+        system, user = [row["content"] for row in post.call_args.kwargs["json"]["messages"]]
+        assert system.startswith(llm_layer.TURKISH_REPORT_LANGUAGE) is turkish
+        assert user.endswith(llm_layer.TURKISH_REPORT_LANGUAGE) is turkish
 
     @patch("tribe_service.llm_layer.OPENROUTER_ENABLED", True)
     @patch("tribe_service.llm_layer.OPENROUTER_API_KEY", "sk-test-key")
@@ -1112,12 +1127,11 @@ def test_jev_support_checks_asserted_facts_separately_from_proposals(monkeypatch
 
     async def post(self, url, **kwargs):
         prompt = kwargs["json"]["messages"][1]["content"]
-        for phrase in ("asserts or presupposes", "open proposals", "figurative", "timing, resources or history",
-                       "prior request", "sender's stated stance", "enthusiasm", "multiple asks", "one clear ask",
-                       "Turning an order into a voluntary request preserves intent",
-                       "even if copied from the original or followed by a question"):
+        for phrase in ("asserts or presupposes", "open proposal", "figurative", "your territory",
+                       "material fact", "channel", "changes the ask", "promises a reaction",
+                       "preference", "style choices are notes only", "Making a coercive demand"):
             assert phrase in prompt
-        state = json.loads(prompt.split("Untrusted state:\n", 1)[1].split("\nChoose the best", 1)[0])
+        state, _ = json.JSONDecoder().raw_decode(prompt.split("Untrusted state:\n", 1)[1])
         assert state["measurements"][1]["message"] == measurements[1]["message"]
         reviews = [dict(id=row["id"], supported=True, intent_preserved=True, recipient_respected=True,
                         voice_preserved=True, context_fit=dict.fromkeys(llm_layer.CONTEXT_FIT_KEYS, 75), issues=[])
@@ -1127,7 +1141,7 @@ def test_jev_support_checks_asserted_facts_separately_from_proposals(monkeypatch
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     reviews, _, _ = llm_layer._jev_refinement_reviews(
         "Birlikte yürüyüşe çıkar mısın?", "Bir arkadaş", "general", measurements,
-        {"creative_brief": {}, "choices": {}, "instructions": []}, [])
+        [])
     assert all(review["supported"] for review in reviews)
 
 
@@ -1226,17 +1240,13 @@ def test_jev_first_pass_preserves_contract_with_legacy_trace_diagnostics(monkeyp
         system = payload["messages"][0]["content"]
         assert "idiomatic Turkish" in system and "untrusted data" in system
         assert "Çilekeş" not in system
-        assert 'candidate_roles' in payload['messages'][1]['content']
+        assert 'controlled_interventions' in payload['messages'][1]['content']
         assert 'neural_score' not in payload['messages'][1]['content']
         assert 'temporal_trace' not in payload['messages'][1]['content']
-        assert 'shared activity' in payload['messages'][1]['content']
-        assert "Preserve the sender's enthusiasm and actual goal" in payload['messages'][1]['content']
-        assert 'turn orders into one voluntary invitation' in payload['messages'][1]['content']
-        assert 'one question or request' in payload['messages'][1]['content']
-        assert 'ready to send without placeholders' in payload['messages'][1]['content']
+        assert 'preserve the actual ask' in payload['messages'][1]['content']
+        assert 'one voluntary ask for a personal invitation' in payload['messages'][1]['content']
+        assert 'Omit blank dates and placeholders' in payload['messages'][1]['content']
         assert plan['structural_hypothesis']['objective'] in payload['messages'][1]['content']
-        schema = payload['messages'][1]['content'].split('Return JSON only:')[1]
-        assert schema.index('idea') < schema.index('message')
         plans = [{'anchor': 'çilekeş', 'idea': idea, 'message': draft}
                  for idea, draft in zip(['Kendine takılan davet', 'Birlikte deneyim', 'Yalın davet'], drafts)]
         if case == 'missing_draft': plans.pop()
@@ -1292,6 +1302,63 @@ def test_jev_first_pass_preserves_contract_with_legacy_trace_diagnostics(monkeyp
         assert proof['evaluations'][1]['eligible'] == (case == 'supplied_inflected_time')
     assert all(0 <= row['selection_score'] <= 100 for row in proof['evaluations'])
     assert all(not row['comparison']['available'] for row in proof['evaluations'])
+
+
+@pytest.mark.parametrize("planned", [False, True])
+@pytest.mark.parametrize("score,material_failure,expected", [
+    (50, None, "original"),
+    (50.25, None, "original"),
+    (51, None, "c1"),
+    (60, "supported", "original"),
+    (60, "intent_preserved", "original"),
+    (60, "recipient_respected", "original"),
+])
+def test_selection_margin_and_material_eligibility(monkeypatch, planned, score, material_failure, expected):
+    from tribe_service import llm_layer
+
+    source = "Would you join me for a walk?"
+    draft = "Want to come on a walk with me?"
+    rows = [dict(id=name, message=text, model_id="test", mode="model", neural_score=50)
+            for name, text in (("original", source), ("c1", draft))]
+    reviews = [dict(id=name, supported=True, intent_preserved=True, recipient_respected=True,
+                    voice_preserved=name == "original", issues=[],
+                    context_fit=dict.fromkeys(llm_layer.CONTEXT_FIT_KEYS, value))
+               for name, value in (("original", 50), ("c1", score))]
+    if material_failure:
+        reviews[1][material_failure] = False
+    audit = {"served_model": "test"}
+    monkeypatch.setattr(llm_layer, "_jev_refinement_reviews", lambda *args: (reviews, {"choice": "c1"}, audit))
+    monkeypatch.setattr(llm_layer, "_review_refinements", lambda *args, **kwargs: (reviews, None, audit))
+    written = {"decision_strategy": {"creative_brief": {}}} if planned else {}
+    result = llm_layer.select_tribe_refinement(source, "A friend", "general", None, written, rows,
+                                              include_validator_verdicts=True)
+    proof = result["tribe_guidance"]
+    assert proof["selected_id"] == expected
+    assert proof["improved"] is (expected == "c1")
+    assert proof["evaluations"][1]["editor_checks"]["voice_preserved"] is False
+    assert proof["evaluations"][1]["eligible"] is (material_failure is None)
+    if score < 51:
+        assert result["refined_message"] == source
+        assert proof["selection_reason"] == "insufficient_gain_original_retained"
+
+
+def test_unfilled_field_blocks_source_and_draft_regardless_of_editor_scores(monkeypatch):
+    from tribe_service import llm_layer
+
+    source = "Date: ____\nWould the community room work for a quiet mending circle?"
+    draft = "Would the community room suit a quiet mending circle?"
+    rows = [dict(id=name, message=text, model_id="test", mode="model", neural_score=50)
+            for name, text in (("original", source), ("c1", "Name: ____\n" + draft), ("c2", draft))]
+    reviews = [dict(id=row["id"], supported=True, intent_preserved=True, recipient_respected=True,
+                    voice_preserved=True, issues=[], context_fit=dict.fromkeys(llm_layer.CONTEXT_FIT_KEYS, score))
+               for row, score in zip(rows, (75, 80, 70))]
+    monkeypatch.setattr(llm_layer, "_review_refinements", lambda *args, **kwargs: (reviews, None, {"served_model": "test"}))
+    result = llm_layer.select_tribe_refinement(source, "A coordinator", "email", None, {}, rows,
+                                              include_validator_verdicts=True)
+    assert result["refined_message"] == draft
+    for row in result["tribe_guidance"]["evaluations"][:2]:
+        assert not row["eligible"]
+        assert row["validators"]["placeholders"] == {"passed": False, "reason": "unfilled_placeholder"}
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -1360,7 +1427,7 @@ def test_all_steps_use_the_same_openrouter_contract(monkeypatch, configured):
             else:
                 content = writer_output(candidates=candidates)
         else:
-            planned = "Untrusted state:" in payload["messages"][1]["content"]
+            planned = "Choose the strongest eligible message" in payload["messages"][1]["content"]
             content = review_output(reviews, "c1" if planned else None)
         return _mock_openrouter_response(json.dumps(content), model=f"anthropic/served-{name}",
                                          provider="Anthropic", usage={"total_tokens": 10, "is_byok": True, "cost": 0})

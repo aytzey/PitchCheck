@@ -448,8 +448,8 @@ class TestScore:
                 "refined_message": None, "safety_notes": [], "questions": [],
             }
 
-        def fake_review(prompt, measurements):
-            assert "Actual TRIBE measurements" in prompt
+        def fake_review(prompt, measurements, *, source):
+            assert "Untrusted state:" in prompt
             assert "Çilekeş" in prompt
             reviews = [
                 {"id": key, "supported": key != "c3", "intent_preserved": True,
@@ -756,7 +756,9 @@ def test_refine_rejects_length_mismatch_after_measuring_all_candidates(monkeypat
     assert evaluations[2]["eligible"] is (not all_wrong_length)
     assert "length" in str(result["critic_notes"]).lower()
     critic_text = json.dumps(critic_payloads[0], ensure_ascii=False)
-    assert "80–120%" in critic_text and "paragraph" in critic_text and "details" in critic_text
+    assert "material fact" in critic_text
+    assert critic_payloads[0]["reasoning"] == {"effort": "minimal"}
+    assert writer_payloads[0]["reasoning"] == {"effort": "none"}
 
 
 def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_drafts(monkeypatch):
@@ -829,7 +831,7 @@ def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_draf
             state, _ = json.JSONDecoder().raw_decode(prompt.split("Untrusted state:\n", 1)[1])
             events.append(("editor", state))
             assert [row["message"] for row in state["measurements"]] == [original, *drafts]
-            assert all(row["signed_cortical_evidence"]["available"] for row in state["measurements"])
+            assert all(set(row) == {"id", "message"} for row in state["measurements"])
             assert all("temporal_trace" not in row for row in state["measurements"])
             # Even a mistaken editor cannot authorize fabricated ticket/date facts.
             reviews = [dict(id=key, supported=True, intent_preserved=True, recipient_respected=True,
@@ -841,7 +843,7 @@ def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_draf
             assert name == "refinement_writer"
             events.append(("writer", payload))
             assert payload["max_tokens"] >= 8192
-            assert "company" in prompt and "controlled_interventions" in prompt
+            assert "controlled_interventions" in prompt
             target_feature = events[1][1]["controlled_interventions"][0]["target_feature"]
             assert '"objective": "' + target_feature + '"' in prompt
             assert "baseline_windows" not in prompt

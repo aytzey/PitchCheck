@@ -126,6 +126,8 @@ The app auto-detects your GPU situation:
 - **NVIDIA GPU available** → runs the TRIBE service locally via Docker on `127.0.0.1:8090`
 - **No GPU** → enter a Vast.ai API key, PitchCheck finds the cheapest matching instance, deploys, scores, and destroys on disconnect
 
+Select **PitchServer** in the desktop app to connect to the [hosted service on Modal](https://aytzey--pitchserver-web.us-east.modal.run) with your PitchServer account.
+
 API keys stay in memory. Nothing hits disk.
 
 ### From Source
@@ -153,6 +155,10 @@ docker compose up -d --build
 
 App runs on `http://localhost:3000`.
 
+Outside this Compose setup, the Next.js server defaults to the hosted PitchServer on Modal. Set `TRIBE_SERVICE_USERNAME` and `TRIBE_SERVICE_PASSWORD` in the Next.js server environment to enable scoring and refinement. Set `TRIBE_SERVICE_URL` to use a different backend.
+
+To self-host PitchServer behind Traefik with `deploy/pitchserver.compose.yml`, set `PITCHSERVER_IMAGE` to your verified image and `PITCHSERVER_HOST` to your bare hostname (for example, `pitchserver.example.com`).
+
 ### Deploy on Modal
 
 From the repository root, use an authenticated Modal CLI with `python-dotenv` installed in its Python environment. Keep your private dotenv file and existing auth JSON outside the checkout. Use the same Modal environment for all commands.
@@ -173,9 +179,9 @@ Set `PITCHSERVER_MODAL_GPU` (default `L4`, requires bfloat16 support) and `PITCH
 
 PitchCheck includes a production-oriented Expo mobile client in `mobile/` with the same dark design language as desktop and native runtime controls:
 
-- **PitchServer** runtime
+- **PitchServer** runtime on Modal, using your PitchServer account
 - **Vast AI** runtime
-- Transport mode toggle (`auto`, `next-api`, `direct`)
+- Transport mode toggle (`auto`, `next-api`, `direct`) for custom backends
 - Runtime health probing before scoring
 - Secure local credential storage (`expo-secure-store`)
 - EAS build profiles for development/preview/production and iOS submit scripts
@@ -262,8 +268,8 @@ python -m tribe_service.auth token revoke my-agent
 `add` prints the bearer token once. Save it in your secret store. `list` shows token names and creation times. `revoke` takes effect on subsequent requests without restarting PitchServer.
 
 ```bash
-claude mcp add --transport http pitch https://pitchserver.machinity.ai/mcp --header "Authorization: Bearer <token>"
-codex mcp add pitch --url https://pitchserver.machinity.ai/mcp --bearer-token-env-var PITCH_MCP_TOKEN
+claude mcp add --transport http pitch https://aytzey--pitchserver-web.us-east.modal.run/mcp --header "Authorization: Bearer <token>"
+codex mcp add pitch --url https://aytzey--pitchserver-web.us-east.modal.run/mcp --bearer-token-env-var PITCH_MCP_TOKEN
 ```
 
 Set `PITCH_MCP_TOKEN` in the Codex process environment to the emitted token before connecting.
@@ -323,7 +329,7 @@ Run from the repository root with the Python 3.11 service environment (`PITCH_PY
 
 ```bash
 RUN_DIR=out/eval-$(date -u +%Y%m%dT%H%M%SZ)
-"$PITCH_PY" scripts/eval-pipeline.py run --base-url https://pitchserver.machinity.ai --out "$RUN_DIR"
+"$PITCH_PY" scripts/eval-pipeline.py run --base-url https://aytzey--pitchserver-web.us-east.modal.run --out "$RUN_DIR"
 "$PITCH_PY" scripts/eval-pipeline.py check "$RUN_DIR"
 ```
 
@@ -411,7 +417,7 @@ inventing another option's limitations, or assuming unstated units.
 | `TRIBE_ACCELERATE_MAX_GPU_MEMORY_GB` | `auto` | GPU memory cap for Accelerate offload |
 | `TRIBE_ACCELERATE_MAX_CPU_MEMORY_GB` | `32` | CPU RAM cap for Accelerate offload |
 | `TRIBE_ACCELERATE_OFFLOAD_FOLDER` | `/models/offload` | Disk folder for Accelerate offloaded weights |
-| `TRIBE_SERVICE_URL` | `http://tribe-service:8090` | Backend URL for frontend |
+| `TRIBE_SERVICE_URL` | `https://aytzey--pitchserver-web.us-east.modal.run` | Next.js backend URL. Docker Compose supplies its internal service URL. |
 | `PITCHCHECK_TRIBE_IMAGE` | `ghcr.io/aytzey/pitchcheck-tribe:latest` | Runtime image override |
 
 </details>

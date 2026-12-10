@@ -79,4 +79,5 @@ jobs:
           touch /tmp/pitchcheck-service.env
           PITCHSERVER_IMAGE=pitchcheck-tribe:ci \
             PITCHSERVER_ENV_FILE=/tmp/pitchcheck-service.env \
+            PITCHSERVER_HOST=pitchserver.example.com \
             docker compose -f deploy/pitchserver.compose.yml config --quiet

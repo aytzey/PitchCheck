@@ -16,7 +16,8 @@ import * as Clipboard from "expo-clipboard";
 import Constants from "expo-constants";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { isProbablyHttpUrl } from "./src/network";
-import { defaultSettings, loadSettings, probeRuntime, saveSettings, scorePitch } from "./src/runtime";
+import { defaultSettings, probeRuntime, scorePitch, usesHostedPitchServer } from "./src/runtime";
+import { loadSettings, saveSettings } from "./src/settings";
 import { clearPendingDraft, loadPendingDraft, savePendingDraft } from "./src/draft-queue";
 import { getRuntimeEvents } from "./src/telemetry";
 import { platformValues, RuntimeKind, RuntimeProbe, RuntimeSettings, type PitchScoreReport, type Platform, type TransportMode } from "./src/types";
@@ -73,6 +74,7 @@ export default function App() {
 
 
   const runtimeLabel = settings.runtime === "pitchserver" ? "PitchServer" : "Vast AI";
+  const hosted = usesHostedPitchServer(settings);
   const activeRuntimeUrl = settings.runtime === "pitchserver" ? settings.pitchserverUrl : settings.vastUrl;
   const insecureHttpWarning =
     NativePlatform.OS === "ios" &&
@@ -177,7 +179,15 @@ export default function App() {
             </View>
 
             {settings.runtime === "pitchserver" ? (
-              <Field label="PitchServer URL" value={settings.pitchserverUrl} placeholder="http://127.0.0.1:8090" onChange={(v) => void patchSettings({ pitchserverUrl: v })} />
+              <>
+                <Field label="PitchServer URL" value={settings.pitchserverUrl} placeholder={defaultSettings.pitchserverUrl} onChange={(v) => void patchSettings({ pitchserverUrl: v })} />
+                {hosted && (
+                  <>
+                    <Field label="PitchServer username" value={settings.pitchserverUsername} placeholder="Username" onChange={(v) => void patchSettings({ pitchserverUsername: v })} />
+                    <Field label="PitchServer password" value={settings.pitchserverPassword} placeholder="Password" secure onChange={(v) => void patchSettings({ pitchserverPassword: v })} />
+                  </>
+                )}
+              </>
             ) : (
               <>
                 <Field label="Vast Runtime URL" value={settings.vastUrl} placeholder="https://your-vast-instance" onChange={(v) => void patchSettings({ vastUrl: v })} />
@@ -202,11 +212,13 @@ export default function App() {
 
             <Field label="OpenRouter Model" value={settings.openRouterModel} placeholder="anthropic/claude-sonnet-4.6" onChange={(v) => void patchSettings({ openRouterModel: v })} />
 
-            <View style={styles.segmented}>
-              {(Object.keys(transportLabels) as TransportMode[]).map((mode) => (
-                <SegmentButton key={mode} label={transportLabels[mode]} active={settings.transportMode === mode} onPress={() => void patchSettings({ transportMode: mode })} />
-              ))}
-            </View>
+            {!hosted && (
+              <View style={styles.segmented}>
+                {(Object.keys(transportLabels) as TransportMode[]).map((mode) => (
+                  <SegmentButton key={mode} label={transportLabels[mode]} active={settings.transportMode === mode} onPress={() => void patchSettings({ transportMode: mode })} />
+                ))}
+              </View>
+            )}
 
             <Pressable style={styles.secondaryButton} onPress={() => void runProbe()} disabled={probing}>
               <Text style={styles.secondaryButtonText}>{probing ? "Checking runtime…" : "Check Runtime"}</Text>

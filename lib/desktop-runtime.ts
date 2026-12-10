@@ -32,7 +32,6 @@ export interface DesktopRuntimeStatus {
 export interface DesktopRuntimeConfig {
   runtimeKind?: Exclude<RuntimeMode, "disconnected">;
   vastApiKey?: string;
-  pitchServerSshPassword?: string;
   pitchServerUsername?: string;
   pitchServerPassword?: string;
   openRouterApiKey?: string;

@@ -24,6 +24,8 @@ export interface PitchScoreReport {
 export interface RuntimeSettings {
   runtime: RuntimeKind;
   pitchserverUrl: string;
+  pitchserverUsername: string;
+  pitchserverPassword: string;
   vastUrl: string;
   vastApiKey: string;
   openRouterModel: string;

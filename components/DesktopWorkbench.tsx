@@ -142,10 +142,8 @@ const DEPLOY_STEPS = [
 ];
 
 const PITCHSERVER_STEPS = [
-  "Updating image",
-  "Starting container",
-  "Opening SSH tunnel",
   "Health check",
+  "Signing in",
   "Ready",
 ];
 
@@ -258,7 +256,6 @@ export default function DesktopWorkbench() {
   const [audience, setAudience] = useState<Audience>(DEFAULT_AUDIENCE);
   const [medium, setMedium] = useState<Medium>(MEDIUMS[0]);
   const [vastApiKey, setVastApiKey] = useState("");
-  const [pitchServerSshPassword, setPitchServerSshPassword] = useState("");
   const [pitchServerUsername, setPitchServerUsername] = useState("pitchserver");
   const [pitchServerPassword, setPitchServerPassword] = useState("");
   const [pitchServerNewUsername, setPitchServerNewUsername] = useState("pitchserver");
@@ -342,7 +339,8 @@ export default function DesktopWorkbench() {
     }
 
     const id = window.setInterval(() => {
-      setDeployStep((current) => Math.min(current + 1, DEPLOY_STEPS.length - 1));
+      const steps = runtimeKind === "pitchserver" ? PITCHSERVER_STEPS : DEPLOY_STEPS;
+      setDeployStep((current) => Math.min(current + 1, steps.length - 1));
     }, 1300);
     return () => window.clearInterval(id);
   }, [busyAction, runtimeKind]);
@@ -401,12 +399,6 @@ export default function DesktopWorkbench() {
       return;
     }
 
-    if (runtimeKind === "pitchserver" && !pitchServerSshPassword.trim()) {
-      const next = "PitchServer SSH password is required for this runtime.";
-      setError(next);
-      setRuntimeMessage(next);
-      return;
-    }
     if (runtimeKind === "pitchserver" && (!pitchServerUsername.trim() || !pitchServerPassword.trim())) {
       const next = "PitchServer username and password are required for this runtime.";
       setError(next);
@@ -421,20 +413,19 @@ export default function DesktopWorkbench() {
       runtimeKind === "vast"
         ? "Searching for the cheapest viable Vast.ai GPU..."
         : runtimeKind === "pitchserver"
-        ? "Updating PitchServer and opening the SSH tunnel..."
+        ? "Connecting to PitchServer on Modal..."
         : "Starting local GPU runtime...",
     );
     try {
       const status = await connectDesktopRuntime({
         runtimeKind,
         vastApiKey,
-        pitchServerSshPassword,
         pitchServerUsername,
         pitchServerPassword,
         openRouterApiKey,
         openRouterModel,
         openRouterRefinerModel,
-        image: runtimeKind === "pitchserver" ? DEFAULT_IMAGE : image,
+        image,
         minGpuRamGb,
         maxHourlyPrice,
         preferInterruptible,
@@ -461,7 +452,6 @@ export default function DesktopWorkbench() {
     openRouterModel,
     openRouterRefinerModel,
     pitchServerPassword,
-    pitchServerSshPassword,
     pitchServerUsername,
     preferInterruptible,
     refreshDesktop,
@@ -870,8 +860,6 @@ export default function DesktopWorkbench() {
           status={desktopStatus}
           vastApiKey={vastApiKey}
           setVastApiKey={setVastApiKey}
-          pitchServerSshPassword={pitchServerSshPassword}
-          setPitchServerSshPassword={setPitchServerSshPassword}
           pitchServerUsername={pitchServerUsername}
           setPitchServerUsername={setPitchServerUsername}
           pitchServerPassword={pitchServerPassword}
@@ -1307,8 +1295,6 @@ function RuntimeView({
   status,
   vastApiKey,
   setVastApiKey,
-  pitchServerSshPassword,
-  setPitchServerSshPassword,
   pitchServerUsername,
   setPitchServerUsername,
   pitchServerPassword,
@@ -1346,8 +1332,6 @@ function RuntimeView({
   status: DesktopRuntimeStatus | null;
   vastApiKey: string;
   setVastApiKey: (key: string) => void;
-  pitchServerSshPassword: string;
-  setPitchServerSshPassword: (key: string) => void;
   pitchServerUsername: string;
   setPitchServerUsername: (value: string) => void;
   pitchServerPassword: string;
@@ -1426,8 +1410,6 @@ function RuntimeView({
             runtimeKind={runtimeKind}
             vastApiKey={vastApiKey}
             setVastApiKey={setVastApiKey}
-            pitchServerSshPassword={pitchServerSshPassword}
-            setPitchServerSshPassword={setPitchServerSshPassword}
             pitchServerUsername={pitchServerUsername}
             setPitchServerUsername={setPitchServerUsername}
             pitchServerPassword={pitchServerPassword}
@@ -2449,7 +2431,7 @@ function RuntimeCard({
         <div className="pc-runtime-title">
           <h2>{title}</h2>
           {active && <StatusPill tone="ok">Active</StatusPill>}
-          {working && <StatusPill tone="warn" pulse>{local ? "Connecting" : pitchServer ? "Updating" : "Deploying"}</StatusPill>}
+          {working && <StatusPill tone="warn" pulse>{local || pitchServer ? "Connecting" : "Deploying"}</StatusPill>}
         </div>
         <p>
           {!desktopMode && local
@@ -2457,7 +2439,7 @@ function RuntimeCard({
             : local
             ? "Runs the TRIBE service on your NVIDIA GPU via Docker. Zero egress, zero rental cost."
             : pitchServer
-            ? "Uses the Machinity RTX5080 box over an SSH tunnel and keeps the TRIBE image fresh on the server."
+            ? "Scores through the hosted PitchServer on Modal."
             : "Rents the cheapest viable GPU and deploys the runtime image when local hardware is unavailable."}
         </p>
         <div className="pc-spec-grid">
@@ -2469,9 +2451,8 @@ function RuntimeCard({
             </>
           ) : pitchServer ? (
             <>
-              <Spec k="SERVER" v="RTX 5080" />
-              <Spec k="SSH" v=":2022 tunnel" />
-              <Spec k="DOCKER" v={active ? "running" : "remote"} />
+              <Spec k="SERVER" v="Modal" />
+              <Spec k="TRANSPORT" v="HTTPS" />
             </>
           ) : (
             <>
@@ -2505,8 +2486,6 @@ function RuntimeConfig({
   runtimeKind,
   vastApiKey,
   setVastApiKey,
-  pitchServerSshPassword,
-  setPitchServerSshPassword,
   pitchServerUsername,
   setPitchServerUsername,
   pitchServerPassword,
@@ -2537,8 +2516,6 @@ function RuntimeConfig({
   runtimeKind: RuntimeKind;
   vastApiKey: string;
   setVastApiKey: (key: string) => void;
-  pitchServerSshPassword: string;
-  setPitchServerSshPassword: (key: string) => void;
   pitchServerUsername: string;
   setPitchServerUsername: (value: string) => void;
   pitchServerPassword: string;
@@ -2568,22 +2545,14 @@ function RuntimeConfig({
   const pitchServerConnected = runtimeKind === "pitchserver" && status?.mode === "pitchserver" && status.connected;
   return (
     <div className="pc-config-panel">
-      <Field
-        label={runtimeKind === "pitchserver" ? "PitchServer image" : "Runtime image"}
-        hint={runtimeKind === "pitchserver" ? "PitchServer pulls the published GHCR image; local image aliases are ignored." : undefined}
-      >
-        <input
-          value={runtimeKind === "pitchserver" ? DEFAULT_IMAGE : image}
-          onChange={(event) => setImage(event.target.value)}
-          disabled={runtimeKind === "pitchserver"}
-        />
-      </Field>
+      {runtimeKind !== "pitchserver" && (
+        <Field label="Runtime image">
+          <input value={image} onChange={(event) => setImage(event.target.value)} />
+        </Field>
+      )}
       {runtimeKind === "pitchserver" ? (
         <>
-          <Field label="PitchServer SSH password" hint="Used only for deployment/tunnel. It is never saved to runtime.env.">
-            <input type="password" value={pitchServerSshPassword} onChange={(event) => setPitchServerSshPassword(event.target.value)} placeholder="Required for SSH tunnel" />
-          </Field>
-          <Field label="PitchServer username" hint="Seeds the server login on first setup; after that it must match the current server login.">
+          <Field label="PitchServer username" hint="Use your existing PitchServer account.">
             <input value={pitchServerUsername} onChange={(event) => {
               setPitchServerUsername(event.target.value);
               if (!pitchServerConnected) setPitchServerNewUsername(event.target.value);
@@ -2653,9 +2622,9 @@ function DeployTimeline({ runtimeKind, state, step, offer }: { runtimeKind: Runt
         return <DeployStep key={label} index={index} label={label} done={done} active={active} last={index === steps.length - 1} />;
       })}
       <div className="pc-live-log mono">
-        <p>{runtimeKind === "pitchserver" ? "$ ssh -p 2022 pitchserver update" : `$ search --verified --max-price ${formatPrice(offer?.dph_total) || "$0.450/hr"}`}</p>
-        <p>{runtimeKind === "pitchserver" ? "using Machinity RTX5080 over local SSH tunnel" : offer?.gpu_name ? `selected ${offer.gpu_name} at ${formatPrice(offer.dph_total)}` : "waiting for offer selection"}</p>
-        <p>{state === "connected" ? "health check passed" : "container logs streaming..."}</p>
+        <p>{runtimeKind === "pitchserver" ? "Connecting to PitchServer over HTTPS" : `$ search --verified --max-price ${formatPrice(offer?.dph_total) || "$0.450/hr"}`}</p>
+        <p>{runtimeKind === "pitchserver" ? "using the hosted Modal runtime" : offer?.gpu_name ? `selected ${offer.gpu_name} at ${formatPrice(offer.dph_total)}` : "waiting for offer selection"}</p>
+        <p>{state === "connected" ? "health check passed" : runtimeKind === "pitchserver" ? "waiting for the service..." : "container logs streaming..."}</p>
       </div>
     </div>
   );
@@ -2815,7 +2784,7 @@ function StatusStrip({
 }) {
   return (
     <footer className="pc-status-strip">
-      <StripItem k="RUNTIME" v={!desktopMode ? "web / api" : runtimeKind === "local" ? "local / gpu" : runtimeKind === "pitchserver" ? "pitchserver / ssh" : "vast.ai / remote"} />
+      <StripItem k="RUNTIME" v={!desktopMode ? "web / api" : runtimeKind === "local" ? "local / gpu" : runtimeKind === "pitchserver" ? "pitchserver / https" : "vast.ai / remote"} />
       <StripItem k="MODEL" v={shorten(model, 34)} />
       <StripItem k="SCORE" v={report ? `${Math.round(report.persuasion_score)}/100` : "-"} />
       <StripItem k="COST" v={formatPrice(cost)} />

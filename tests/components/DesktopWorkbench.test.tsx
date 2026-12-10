@@ -88,17 +88,17 @@ describe("DesktopWorkbench", () => {
     expect(screen.getByText("03 / Runtime selection")).toBeDefined();
   });
 
-  it("shows PitchServer as an unsaved runtime password option", () => {
+  it("shows PitchServer on Modal with its password outside machine settings", () => {
     window.history.replaceState(null, "", "/#runtime");
 
     const { unmount } = render(<DesktopWorkbench />);
 
     expect(screen.getByText("PitchServer")).toBeDefined();
+    expect(screen.getByText("Scores through the hosted PitchServer on Modal.")).toBeDefined();
 
     unmount();
     window.history.replaceState(null, "", "/#settings");
     render(<DesktopWorkbench />);
-    expect(screen.queryByLabelText(/PitchServer SSH password/)).toBeNull();
     expect(screen.queryByLabelText(/PitchServer username/)).toBeNull();
     expect(screen.queryByLabelText(/PitchServer password/)).toBeNull();
   });
@@ -153,7 +153,7 @@ describe("DesktopWorkbench", () => {
         return {
           mode: "pitchserver",
           connected: true,
-          service_url: "http://127.0.0.1:18090",
+          service_url: "https://aytzey--pitchserver-web.us-east.modal.run",
           local_gpu: { available: true },
           image: "ghcr.io/aytzey/pitchcheck-tribe:latest",
         };

@@ -69,6 +69,8 @@ from tribe_service.auth import (
     InvalidCredentialUpdateError,
     InvalidCredentialsError,
 )
+from tribe_service.errors import PitchError
+from tribe_service.mcp import MAX_BODY_BYTES as MCP_MAX_BODY_BYTES, Job, McpAuthMiddleware, McpJobs, router as mcp_router
 
 LOGGER = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -121,6 +123,7 @@ class RequestBodyLimitMiddleware:
         if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}:
             return await self.app(scope, receive, send)
         body = bytearray()
+        limit = min(MAX_REQUEST_BODY_BYTES, MCP_MAX_BODY_BYTES) if scope.get("state", {}).get("mcp_owner") else MAX_REQUEST_BODY_BYTES
         try:
             async with asyncio.timeout(15):
                 while True:
@@ -128,7 +131,7 @@ class RequestBodyLimitMiddleware:
                     if event["type"] == "http.disconnect":
                         return
                     chunk = event.get("body", b"")
-                    if len(body) + len(chunk) > MAX_REQUEST_BODY_BYTES:
+                    if len(body) + len(chunk) > limit:
                         return await JSONResponse({"detail": "Request body too large."}, 413)(scope, receive, send)
                     body.extend(chunk)
                     if not event.get("more_body", False):
@@ -162,6 +165,7 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        await mcp_jobs.close()
         monitor.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await monitor
@@ -190,6 +194,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+app.add_middleware(McpAuthMiddleware, verify=lambda token: AUTH_STORE.verify_agent_token(token))
 
 
 def _auth_error(error: Exception) -> HTTPException:
@@ -246,7 +251,7 @@ async def _score_text_with_backpressure(message: str):
 
 
 def _service_error(exc: Exception, *, detail: str, status: int, queue_detail: str, timeout_detail: str):
-    reason = getattr(exc, "reason", None)
+    reason = exc.reason if isinstance(exc, PitchError) else "internal_error"
     if reason == "queue_timeout":
         status, detail = 429, queue_detail
     elif reason == "timeout":
@@ -257,7 +262,7 @@ def _service_error(exc: Exception, *, detail: str, status: int, queue_detail: st
         status, detail = 503, "The GPU ran out of memory. Try again shortly."
     elif isinstance(exc, RuntimeError) and "API key is missing" in str(exc):
         status, detail, reason = 503, "OpenRouter API key is missing.", "llm_unavailable"
-    elif isinstance(reason, str) and reason.startswith("llm_"):
+    elif reason.startswith("llm_"):
         status, detail = 502, "The language model could not complete the request."
     elif reason == "validation_rejected":
         status, detail = 422, "The result did not pass validation."
@@ -329,33 +334,30 @@ def auth_logout(
     return {"ok": True}
 
 
+async def _interpret_scored_pitch(predictions, message: str, persona: str, platform: str,
+                                  openrouter_model: str | None = None):
+    raw_features, fmri_data, neural_signals = await run_in_threadpool(
+        analyze_predictions, predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE,
+    )
+    llm_result = await _run_with_backpressure(
+        interpret_persuasion,
+        lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS,
+        message=message, persona=persona, platform=platform,
+        neural_signals=neural_signals, raw_features=raw_features, fmri_summary=fmri_data,
+        openrouter_model=openrouter_model,
+    )
+    return llm_result, fmri_data, neural_signals
+
+
 @app.post("/score")
 async def score_pitch(request: PitchScoreRequest, _: str = Depends(require_auth)):
     """Score a sales pitch for persuasion effectiveness against a target persona."""
     try:
-        # 1. Run TRIBE text scoring
         predictions = await _score_text_with_backpressure(request.message)
-
-        # 2. Extract raw features, fMRI summary, and neural signals.
-        raw_features, fmri_data, neural_signals = await run_in_threadpool(
-            analyze_predictions, predictions,
-            text_input_mode=TRIBE_TEXT_INPUT_MODE,
+        llm_result, fmri_data, neural_signals = await _interpret_scored_pitch(
+            predictions, request.message, request.persona, request.platform, request.open_router_model,
         )
 
-        # 3. LLM interpretation or deterministic neural-only report.
-        llm_result = await _run_with_backpressure(
-            interpret_persuasion,
-            lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS,
-            message=request.message,
-            persona=request.persona,
-            platform=request.platform,
-            neural_signals=neural_signals,
-            raw_features=raw_features,
-            fmri_summary=fmri_data,
-            openrouter_model=request.open_router_model,
-        )
-
-        # 4. Assemble PitchScoreReport
         breakdown = [
             BreakdownSection(
                 key=b["key"],
@@ -429,35 +431,42 @@ async def score_pitch(request: PitchScoreRequest, _: str = Depends(require_auth)
         )
 
 
+def _measure_refine_text(text: str, persona: str, platform: str, measurement_id: str) -> dict:
+    return _summarize_refine_text(score_text(text), text, persona, platform, measurement_id)
+
+
+def _summarize_refine_text(predictions, text: str, persona: str, platform: str, measurement_id: str) -> dict:
+    raw, fmri, signals = analyze_predictions(predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE)
+    evidence = _augment_persuasion_evidence(text, persona, platform, raw, fmri)
+    return {
+        "id": measurement_id, "message": text,
+        "model_id": TRIBE_MODEL_ID, "mode": "mock" if TRIBE_ALLOW_MOCK else "model",
+        "neural_score": round(evidence_score_from_analysis(signals, evidence), 3),
+        "quality_weight": float((fmri.get("empirical_evidence") or {}).get("quality_weight", 0)),
+        "neural_signals": signals, "neuro_axes": neuro_axes_from_analysis(signals, evidence),
+        "voxel_count": fmri["voxel_count"], "segments": fmri["segments"],
+        "temporal_trace": fmri.get("temporal_trace", []),
+        "temporal_trace_basis": fmri.get("temporal_trace_basis", "unknown"),
+        "text_feature_model": fmri.get("text_feature_model"),
+        "expected_text_feature_model": fmri.get("expected_text_feature_model"),
+        "text_feature_compatible": fmri.get("text_feature_compatible") is True,
+        "response_features": {key: raw[key] for key in (
+            "global_mean_abs", "global_peak_abs", "focus_ratio", "spatial_spread", "sustain_ratio", "arc_ratio",
+        ) if key in raw},
+        "empirical_evidence": fmri.get("empirical_evidence"),
+        "segment_alignment": fmri.get("segment_alignment", []),
+        "alignment_status": fmri.get("alignment_status", "model_segments_unavailable"),
+        "runtime_provenance": fmri.get("runtime_provenance", {}),
+    }
+
+
 def _measure_refine_candidates(message: str, candidates: list[str], persona: str, platform: str,
                                baseline: dict | None = None) -> list[dict]:
-    measurements = [baseline] if baseline is not None else []
-    texts = candidates if baseline is not None else [message, *candidates]
-    for index, text in enumerate(texts, start=1 if baseline is not None else 0):
-        predictions = score_text(text)
-        raw, fmri, signals = analyze_predictions(predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE)
-        evidence = _augment_persuasion_evidence(text, persona, platform, raw, fmri)
-        measurements.append({
-            "id": "original" if index == 0 else f"c{index}", "message": text,
-            "model_id": TRIBE_MODEL_ID, "mode": "mock" if TRIBE_ALLOW_MOCK else "model",
-            "neural_score": round(evidence_score_from_analysis(signals, evidence), 3),
-            "quality_weight": float((fmri.get("empirical_evidence") or {}).get("quality_weight", 0)),
-            "neural_signals": signals, "neuro_axes": neuro_axes_from_analysis(signals, evidence),
-            "voxel_count": fmri["voxel_count"], "segments": fmri["segments"],
-            "temporal_trace": fmri.get("temporal_trace", []),
-            "temporal_trace_basis": fmri.get("temporal_trace_basis", "unknown"),
-            "text_feature_model": fmri.get("text_feature_model"),
-            "expected_text_feature_model": fmri.get("expected_text_feature_model"),
-            "text_feature_compatible": fmri.get("text_feature_compatible") is True,
-            "response_features": {key: raw[key] for key in (
-                "global_mean_abs", "global_peak_abs", "focus_ratio", "spatial_spread", "sustain_ratio", "arc_ratio",
-            ) if key in raw},
-            "empirical_evidence": fmri.get("empirical_evidence"),
-            "segment_alignment": fmri.get("segment_alignment", []),
-            "alignment_status": fmri.get("alignment_status", "model_segments_unavailable"),
-            "runtime_provenance": fmri.get("runtime_provenance", {}),
-        })
-    return measurements
+    source = baseline if baseline is not None else _measure_refine_text(message, persona, platform, "original")
+    return [source, *(
+        _measure_refine_text(text, persona, platform, f"c{index}")
+        for index, text in enumerate(candidates, start=1)
+    )]
 
 
 @app.post("/refine")
@@ -530,3 +539,38 @@ async def load_runtime(_: str = Depends(require_auth)):
 @app.post("/runtime/unload")
 async def unload_runtime(_: str = Depends(require_auth)):
     return await gpu_arbiter.unload("requested")
+
+
+async def _score_mcp_text(job: Job, text: str):
+    job.transition("queued")
+    return await gpu_arbiter.run(
+        score_text, text, priority="background", words=count_words(text), timeout=TRIBE_SCORE_TIMEOUT_SECONDS,
+        on_start=lambda: job.transition("running"), on_blocked=lambda: job.transition("queued", "gpu_busy"),
+    )
+
+
+async def _mcp_score(job: Job, message: str, persona: str, platform: str):
+    predictions = await _score_mcp_text(job, message)
+    job.models.update(tribe=TRIBE_MODEL_ID, mode="mock" if TRIBE_ALLOW_MOCK else "model")
+    report, _, _ = await _interpret_scored_pitch(predictions, message, persona, platform)
+    if model := (report.get("robustness") or {}).get("llm_model"):
+        job.models["report"] = model
+    return report
+
+
+async def _mcp_measure(job: Job, text: str, persona: str, platform: str, measurement_id: str):
+    predictions = await _score_mcp_text(job, text)
+    return await run_in_threadpool(_summarize_refine_text, predictions, text, persona, platform, measurement_id)
+
+
+async def _mcp_llm(function, *args, **kwargs):
+    return await _run_with_backpressure(function, *args, lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS, **kwargs)
+
+
+async def _unload_mcp_idle_gpu():
+    if not gpu_arbiter.has_work:
+        await gpu_arbiter.unload("idle_timeout")
+
+
+mcp_jobs = McpJobs(score=_mcp_score, measure=_mcp_measure, llm=_mcp_llm, unload_when_idle=_unload_mcp_idle_gpu)
+app.include_router(mcp_router(mcp_jobs))

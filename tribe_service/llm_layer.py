@@ -1877,6 +1877,13 @@ def _select_jev_refinement(acceptable: list[dict], baseline: dict, decision: dic
     return best, policy
 
 
+REFINE_DETERMINISTIC_RULES = {
+    "length": "Keep the candidate within the source's word-count band.",
+    "concrete_details": "Use only supplied dates, numbers and recognized concrete details.",
+    "placeholders": "Use no new square-bracket placeholders.",
+}
+
+
 def select_tribe_refinement(
     message: str,
     persona: str,
@@ -1885,6 +1892,8 @@ def select_tribe_refinement(
     result: dict[str, Any],
     measurements: list[dict[str, Any]],
     clarification_answers: list[dict[str, Any]] | None = None,
+    *,
+    include_validator_verdicts: bool = False,
 ) -> dict[str, Any]:
     """Select only a measured, context-checked draft; failed validation cannot bypass TRIBE."""
     strategy = result.get("decision_strategy")
@@ -1909,17 +1918,24 @@ def select_tribe_refinement(
         eligible = all(review.get(key) is True for key in ("supported", "intent_preserved", "recipient_respected", "voice_preserved"))
         new_details = sorted(_refine_concrete_details(measured["message"]) - known_details)
         issues = _clean_string_list(review.get("issues"), [], limit=5)
-        if measured["id"] != "original" and not minimum_words <= len(measured["message"].split()) <= maximum_words:
+        validators = {}
+        if measured["id"] != "original":
+            validators = {
+                "length": "within_length_band" if minimum_words <= len(measured["message"].split()) <= maximum_words else "length_out_of_band",
+                "concrete_details": "supported_details" if not new_details else "unsupported_concrete_detail",
+                "placeholders": "no_new_placeholder",
+            }
+            if any(placeholder not in facts for placeholder in re.findall(r"\[[^\[\]\n]{1,200}\]", measured["message"])):
+                validators["placeholders"] = "unfilled_placeholder"
+        if validators.get("length") == "length_out_of_band":
             eligible = False
             issues = [("Uzunluk kaynak metne orantılı değil." if _looks_turkish(message + persona)
                        else "Length is not proportionate to the original."), *issues][:5]
-        if measured["id"] != "original" and new_details:
+        if validators.get("concrete_details") == "unsupported_concrete_detail":
             eligible = False
             label = "Verilmemiş somut ayrıntı: " if _looks_turkish(message + persona) else "Unsupported concrete detail: "
             issues = [label + ", ".join(new_details), *issues][:5]
-        if measured["id"] != "original" and any(
-            placeholder not in facts for placeholder in re.findall(r"\[[^\[\]\n]{1,200}\]", measured["message"])
-        ):
+        if validators.get("placeholders") == "unfilled_placeholder":
             eligible = False
             issues = [("Doldurulmamış yer tutucu." if _looks_turkish(message + persona)
                        else "Unfilled placeholder."), *issues][:5]
@@ -1928,6 +1944,14 @@ def select_tribe_refinement(
                             "selection_score": objective["final_score"], "empirical_objective": objective,
                             "response_shape": _refine_response_shape(measured),
                             "issues": issues})
+        if include_validator_verdicts:
+            evaluations[-1]["validators"] = {
+                key: {"passed": reason in {"within_length_band", "supported_details", "no_new_placeholder"},
+                      "reason": reason}
+                for key, reason in validators.items()
+            }
+            evaluations[-1]["editor_checks"] = {key: review.get(key) is True for key in
+                                                 ("supported", "intent_preserved", "recipient_respected", "voice_preserved")}
     baseline = evaluations[0]
     hypothesis = (strategy or {}).get("structural_hypothesis") or _refine_structural_hypothesis(baseline)
     for row in evaluations:
@@ -1995,22 +2019,12 @@ def _normalise_writer_drafts(parsed: dict, brief: dict, facts: str) -> tuple[lis
     return candidates, plans
 
 
-def refine_pitch_message(
-    message: str,
-    persona: str,
-    platform: str,
-    suggestions: list[str] | None = None,
-    *,
-    clarification_answers: list[dict[str, Any]] | None = None,
-    clarification_round: int = 0,
-    force_rewrite: bool = False,
-    openrouter_model: str | None = None,
-    decision_strategy: dict | None = None,
-) -> dict[str, Any]:
-    """Generate three drafts for subsequent real TRIBE measurement, or ask for missing facts."""
-    if not _openrouter_enabled():
-        raise PitchError("llm_unavailable", "OpenRouter API key is missing; LLM refine is unavailable.")
-    clarification_round = max(0, min(_MAX_CLARIFICATION_ROUNDS, int(clarification_round or 0)))
+def build_refine_writer_prompts(
+    message: str, persona: str, platform: str, suggestions: list[str] | None = None,
+    *, clarification_answers: list[dict[str, Any]] | None = None, clarification_round: int = 0,
+    force_rewrite: bool = False, decision_strategy: dict | None = None,
+) -> tuple[str, str]:
+    """Use the same writing instructions for the server writer and agent briefs."""
     allow_clarification = _refine_allows_clarification(clarification_round, force_rewrite)
     question_limit = _refine_question_limit(clarification_round)
     if decision_strategy:
@@ -2069,12 +2083,41 @@ For allowed clarification, use needs_clarification true and drafts empty. In pla
         prompt += ("\nTürkçe taslakları sesli okur gibi kontrol et. Kişisel mesajda gündelik, akıcı ifadeler kullan. "
                    "Çeviri gibi duran uzun tamlamalar yerine kısa, doğal cümleler kur. "
                    "Konuşanın ağzına yakışan bir davet yaz ve her taslağın ilk cümlesini başka türlü kur.")
+    return REFINE_SYSTEM_PROMPT, prompt
+
+
+def refine_pitch_message(
+    message: str,
+    persona: str,
+    platform: str,
+    suggestions: list[str] | None = None,
+    *,
+    clarification_answers: list[dict[str, Any]] | None = None,
+    clarification_round: int = 0,
+    force_rewrite: bool = False,
+    openrouter_model: str | None = None,
+    decision_strategy: dict | None = None,
+) -> dict[str, Any]:
+    """Generate three drafts for subsequent real TRIBE measurement, or ask for missing facts."""
+    if not _openrouter_enabled():
+        raise PitchError("llm_unavailable", "OpenRouter API key is missing; LLM refine is unavailable.")
+    clarification_round = max(0, min(_MAX_CLARIFICATION_ROUNDS, int(clarification_round or 0)))
+    allow_clarification = _refine_allows_clarification(clarification_round, force_rewrite)
+    question_limit = _refine_question_limit(clarification_round)
+    system_prompt, prompt = build_refine_writer_prompts(
+        message, persona, platform, suggestions, clarification_answers=clarification_answers,
+        clarification_round=clarification_round, force_rewrite=force_rewrite, decision_strategy=decision_strategy,
+    )
+
     def normalise(parsed: dict) -> tuple[dict, list[dict]]:
         writer_plans = []
         if decision_strategy:
             if parsed["drafts"]:
                 candidates, writer_plans = _normalise_writer_drafts(
-                    parsed, brief, "\n".join([message, persona, *factual_answers]))
+                    parsed, decision_strategy["creative_brief"], "\n".join(
+                        [message, persona, *(str(item.get("answer") or "") for item in clarification_answers or [])]
+                    ),
+                )
                 parsed = {**parsed, "candidates": candidates}
             else:
                 parsed = {**parsed, "candidates": []}
@@ -2087,7 +2130,7 @@ For allowed clarification, use needs_clarification true and drafts empty. In pla
     # Leave room for thinking and three complete messages at the source length.
     completion_budget = min(65536, 8192 + math.ceil(len(message) * 3.6))
     (result, writer_plans), writer_call = _call_openrouter(
-        REFINE_SYSTEM_PROMPT, prompt, OPENROUTER_REFINER_MODEL, "refinement_writer",
+        system_prompt, prompt, OPENROUTER_REFINER_MODEL, "refinement_writer",
         _WRITER_SCHEMA, normalise, max_tokens=completion_budget,
     )
     result.update(model=writer_call["served_model"], writer_call=writer_call)

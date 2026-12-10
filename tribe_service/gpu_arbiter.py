@@ -214,6 +214,10 @@ class GpuArbiter:
         return int(self._phase in {"loading", "running"})
 
     @property
+    def has_work(self) -> bool:
+        return self._phase is not None or self._head() is not None
+
+    @property
     def idle_seconds(self) -> float:
         return time.monotonic() - self._last_activity
 
@@ -298,7 +302,8 @@ class GpuArbiter:
             reading.free_gb < TRIBE_GPU_YIELD_FREE_GB or reading.utilization >= TRIBE_GPU_FOREIGN_BUSY_UTIL
         )
 
-    async def _acquire(self, priority: Priority, words: int, queue_timeout: float, loading: bool) -> None:
+    async def _acquire(self, priority: Priority, words: int, queue_timeout: float, loading: bool,
+                       on_blocked: Callable[[], None] | None) -> None:
         need = TRIBE_GPU_MIN_FREE_GB_LONG if words > TRIBE_GPU_LONG_TEXT_WORDS else TRIBE_GPU_MIN_FREE_GB
         poll = TRIBE_GPU_POLL_SECONDS
         if priority == "interactive":
@@ -323,6 +328,8 @@ class GpuArbiter:
                         self._last_activity = time.monotonic()
                         return
                     saw_closed_gate = True
+                    if on_blocked is not None:
+                        on_blocked()
                     background = self._queues["background"]
                     if self._is_loaded() and (self._foreign_demand() or (background and self._blocked(background[0]))):
                         await self._yield("yield_foreign_demand")
@@ -349,17 +356,20 @@ class GpuArbiter:
     async def run(
         self, function: Callable[..., T], *args, priority: Priority, words: int,
         timeout: float | None = None, queue_timeout: float | None = None,
-        loading: bool = False, **kwargs,
+        loading: bool = False, on_start: Callable[[], None] | None = None,
+        on_blocked: Callable[[], None] | None = None, **kwargs,
     ) -> T:
         """Run one synchronous job. Background callers should submit one text per job."""
         if priority == "background":
             queue_timeout = TRIBE_BACKGROUND_MAX_WAIT_SECONDS
         elif queue_timeout is None:
             queue_timeout = TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS
-        await self._acquire(priority, words, queue_timeout, loading)
+        await self._acquire(priority, words, queue_timeout, loading, on_blocked)
 
         async def worker() -> T:
             try:
+                if on_start is not None:
+                    on_start()
                 return await run_in_threadpool(function, *args, **kwargs)
             except GpuOutOfMemoryError as exc:
                 self.record_reason(exc.reason)

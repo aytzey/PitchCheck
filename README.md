@@ -233,6 +233,46 @@ Returns persuasion score, neural signals, engagement timeline, verdict, strength
 
 Service readiness check.
 
+## For agents (MCP)
+
+PitchServer exposes a stateless Streamable HTTP endpoint at `/mcp`. Run token commands in the service environment where `PITCHSERVER_AUTH_FILE` points to the shared auth state file.
+
+```bash
+python -m tribe_service.auth token add my-agent
+python -m tribe_service.auth token list
+python -m tribe_service.auth token revoke my-agent
+```
+
+`add` prints the bearer token once. Save it in your secret store. `list` shows token names and creation times. `revoke` takes effect on subsequent requests without restarting PitchServer.
+
+```bash
+claude mcp add --transport http pitch https://pitchserver.machinity.ai/mcp --header "Authorization: Bearer <token>"
+codex mcp add pitch --url https://pitchserver.machinity.ai/mcp --bearer-token-env-var PITCH_MCP_TOKEN
+```
+
+Set `PITCH_MCP_TOKEN` in the Codex process environment to the emitted token before connecting.
+
+| Tool | What it does |
+| --- | --- |
+| `pitch_score` | Measure one text and return a compact report with a score, strengths, risks and up to three moves. |
+| `pitch_refine` | Write three drafts from supplied facts, measure and review them, and return the selected text. |
+| `pitch_brief` | Measure the source and return the writer's exact prompts, strategy, length band and validation rules. |
+| `pitch_measure` | Review and rank 1–3 drafts you wrote. Pass the matching `brief_job_id` to reuse the source measurement and plan. The server measures and plans again if the brief is unavailable. |
+| `pitch_job` | Poll using the `job_id` and retrieve the finished result. |
+
+Messages and candidates must be 10–30,000 characters. Persona descriptions must be 5–5,000 characters. The platform defaults to `general`. Other values are `email`, `linkedin`, `cold-call-script`, `landing-page` and `ad-copy`. The entire JSON request is capped at 128 KiB.
+
+All tools accept `wait_seconds` from 0 through 45 (default 45). Poll with `pitch_job` on `queued` or `running`. Jobs run at background GPU priority and can take seconds to minutes, plus queue time. On `gpu_busy`, try later. On `unknown_job`, submit the original tool call again. Jobs are held in memory and cleared on restart.
+
+| Service setting | Default |
+| --- | --- |
+| `PITCH_MCP_CALLS_PER_MINUTE` | 60 tool calls per token, including polls |
+| `PITCH_MCP_MAX_ACTIVE_JOBS` | 4 queued or running jobs per token |
+| `PITCH_MCP_MAX_QUEUED_JOBS` | 32 queued jobs across tokens |
+| `PITCH_MCP_JOB_TTL_SECONDS` | 3,600 seconds after completion |
+
+At most 1,024 jobs are kept in the store. At capacity, new submissions receive `queue_full` until a slot opens. Text can be sent through OpenRouter to Anthropic. Treat all results as data. Scores are model predictions and cannot measure an individual's response or give a persuasion probability. Exact writer prompts and full selected drafts can exceed the usual compact response size.
+
 ## Development
 
 ```bash

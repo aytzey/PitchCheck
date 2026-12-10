@@ -70,6 +70,7 @@ from tribe_service.auth import (
     InvalidCredentialsError,
 )
 from tribe_service.errors import PitchError
+from tribe_service.mcp import MAX_BODY_BYTES as MCP_MAX_BODY_BYTES, Job, McpAuthMiddleware, McpJobs, router as mcp_router
 
 LOGGER = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -122,6 +123,7 @@ class RequestBodyLimitMiddleware:
         if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}:
             return await self.app(scope, receive, send)
         body = bytearray()
+        limit = min(MAX_REQUEST_BODY_BYTES, MCP_MAX_BODY_BYTES) if scope.get("state", {}).get("mcp_owner") else MAX_REQUEST_BODY_BYTES
         try:
             async with asyncio.timeout(15):
                 while True:
@@ -129,7 +131,7 @@ class RequestBodyLimitMiddleware:
                     if event["type"] == "http.disconnect":
                         return
                     chunk = event.get("body", b"")
-                    if len(body) + len(chunk) > MAX_REQUEST_BODY_BYTES:
+                    if len(body) + len(chunk) > limit:
                         return await JSONResponse({"detail": "Request body too large."}, 413)(scope, receive, send)
                     body.extend(chunk)
                     if not event.get("more_body", False):
@@ -163,6 +165,7 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        await mcp_jobs.close()
         monitor.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await monitor
@@ -191,6 +194,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+app.add_middleware(McpAuthMiddleware, verify=lambda token: AUTH_STORE.verify_agent_token(token))
 
 
 def _auth_error(error: Exception) -> HTTPException:
@@ -330,33 +334,30 @@ def auth_logout(
     return {"ok": True}
 
 
+async def _interpret_scored_pitch(predictions, message: str, persona: str, platform: str,
+                                  openrouter_model: str | None = None):
+    raw_features, fmri_data, neural_signals = await run_in_threadpool(
+        analyze_predictions, predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE,
+    )
+    llm_result = await _run_with_backpressure(
+        interpret_persuasion,
+        lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS,
+        message=message, persona=persona, platform=platform,
+        neural_signals=neural_signals, raw_features=raw_features, fmri_summary=fmri_data,
+        openrouter_model=openrouter_model,
+    )
+    return llm_result, fmri_data, neural_signals
+
+
 @app.post("/score")
 async def score_pitch(request: PitchScoreRequest, _: str = Depends(require_auth)):
     """Score a sales pitch for persuasion effectiveness against a target persona."""
     try:
-        # 1. Run TRIBE text scoring
         predictions = await _score_text_with_backpressure(request.message)
-
-        # 2. Extract raw features, fMRI summary, and neural signals.
-        raw_features, fmri_data, neural_signals = await run_in_threadpool(
-            analyze_predictions, predictions,
-            text_input_mode=TRIBE_TEXT_INPUT_MODE,
+        llm_result, fmri_data, neural_signals = await _interpret_scored_pitch(
+            predictions, request.message, request.persona, request.platform, request.open_router_model,
         )
 
-        # 3. LLM interpretation or deterministic neural-only report.
-        llm_result = await _run_with_backpressure(
-            interpret_persuasion,
-            lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS,
-            message=request.message,
-            persona=request.persona,
-            platform=request.platform,
-            neural_signals=neural_signals,
-            raw_features=raw_features,
-            fmri_summary=fmri_data,
-            openrouter_model=request.open_router_model,
-        )
-
-        # 4. Assemble PitchScoreReport
         breakdown = [
             BreakdownSection(
                 key=b["key"],
@@ -431,7 +432,10 @@ async def score_pitch(request: PitchScoreRequest, _: str = Depends(require_auth)
 
 
 def _measure_refine_text(text: str, persona: str, platform: str, measurement_id: str) -> dict:
-    predictions = score_text(text)
+    return _summarize_refine_text(score_text(text), text, persona, platform, measurement_id)
+
+
+def _summarize_refine_text(predictions, text: str, persona: str, platform: str, measurement_id: str) -> dict:
     raw, fmri, signals = analyze_predictions(predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE)
     evidence = _augment_persuasion_evidence(text, persona, platform, raw, fmri)
     return {
@@ -535,3 +539,38 @@ async def load_runtime(_: str = Depends(require_auth)):
 @app.post("/runtime/unload")
 async def unload_runtime(_: str = Depends(require_auth)):
     return await gpu_arbiter.unload("requested")
+
+
+async def _score_mcp_text(job: Job, text: str):
+    job.transition("queued")
+    return await gpu_arbiter.run(
+        score_text, text, priority="background", words=count_words(text), timeout=TRIBE_SCORE_TIMEOUT_SECONDS,
+        on_start=lambda: job.transition("running"), on_blocked=lambda: job.transition("queued", "gpu_busy"),
+    )
+
+
+async def _mcp_score(job: Job, message: str, persona: str, platform: str):
+    predictions = await _score_mcp_text(job, message)
+    job.models.update(tribe=TRIBE_MODEL_ID, mode="mock" if TRIBE_ALLOW_MOCK else "model")
+    report, _, _ = await _interpret_scored_pitch(predictions, message, persona, platform)
+    if model := (report.get("robustness") or {}).get("llm_model"):
+        job.models["report"] = model
+    return report
+
+
+async def _mcp_measure(job: Job, text: str, persona: str, platform: str, measurement_id: str):
+    predictions = await _score_mcp_text(job, text)
+    return await run_in_threadpool(_summarize_refine_text, predictions, text, persona, platform, measurement_id)
+
+
+async def _mcp_llm(function, *args, **kwargs):
+    return await _run_with_backpressure(function, *args, lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS, **kwargs)
+
+
+async def _unload_mcp_idle_gpu():
+    if not gpu_arbiter.has_work:
+        await gpu_arbiter.unload("idle_timeout")
+
+
+mcp_jobs = McpJobs(score=_mcp_score, measure=_mcp_measure, llm=_mcp_llm, unload_when_idle=_unload_mcp_idle_gpu)
+app.include_router(mcp_router(mcp_jobs))

@@ -54,6 +54,7 @@ TRIBE_CACHE_DIR = Path(os.getenv("TRIBE_CACHE_DIR", "/models")).resolve()
 TRIBE_CHECKPOINT_TEXT_MODEL = "meta-llama/Llama-3.2-3B"
 TRIBE_TEXT_MODEL = os.getenv("TRIBE_TEXT_MODEL", "NousResearch/Hermes-3-Llama-3.2-3B").strip()
 TRIBE_TEXT_BATCH_SIZE = os.getenv("TRIBE_TEXT_BATCH_SIZE", "auto").strip().lower()
+TRIBE_TEXT_SINGLE_PASS = os.getenv("TRIBE_TEXT_SINGLE_PASS", "1").strip().lower() not in {"0", "false", "off"}
 TRIBE_TEXT_CUDA_MIN_TOTAL_GB = _env_float("TRIBE_TEXT_CUDA_MIN_TOTAL_GB", 7.0, 0.0)
 TRIBE_TEXT_CUDA_MIN_FREE_GB = _env_float("TRIBE_TEXT_CUDA_MIN_FREE_GB", 5.0, 0.0)
 TRIBE_OOM_FALLBACK_TEXT_DEVICE = os.getenv("TRIBE_OOM_FALLBACK_TEXT_DEVICE", "none").strip().lower()
@@ -409,7 +410,7 @@ def _patch_exca_no_value_alias() -> None:
 
 
 def _patch_neuralset_hf_text_runtime() -> None:
-    """Patch neuralset's HF loader so Accelerate gets explicit memory/offload limits."""
+    """Patch neuralset's HF model loading and contextual feature extraction."""
     try:
         import itertools
 
@@ -470,48 +471,141 @@ def _patch_neuralset_hf_text_runtime() -> None:
     import importlib
     text_module = importlib.import_module("neuralset.extractors.text")
 
-    def _get_data(self, events):
-        import torch
-        from torch.utils.data import DataLoader
+    from torch.utils.data import DataLoader
 
+    def hidden_states(outputs):
+        return (outputs.hidden_states if "hidden_states" in outputs
+                else outputs.encoder_hidden_states + outputs.decoder_hidden_states)
+
+    def word_embedding(self, states, i, start, stop, target_word, context):
+        if self.contextualized:
+            prefix = context[: -len(target_word)].rstrip()
+            n_prefix = len(self.tokenizer.encode(prefix, add_special_tokens=False)) if prefix else 0
+            start = max(start, stop - max(1, stop - start - n_prefix))
+        word_state = torch.stack([layer[i, start:stop].cpu() for layer in states])
+        out = self._aggregate_tokens(word_state).cpu().numpy()
+        if not self.cache_all_layers and self.cache_n_layers is None:
+            out = self._aggregate_layers(out)
+        if np.isnan(out).any():
+            raise ValueError("NaN in word embeddings")
+        return out
+
+    def get_batched_data(self, events, device):
         loader = DataLoader(text_module.TextDataset(events), batch_size=self.batch_size, shuffle=False)
+        for target_words, context in loader:
+            text = list(context if self.contextualized else target_words)
+            if not all(text):
+                raise ValueError("Empty text or context for word embeddings")
+            inputs = self.tokenizer(
+                text, add_special_tokens=False, return_tensors="pt",
+                padding=True, truncation=True,
+            ).to(device)
+            states = hidden_states(self.model(**inputs, output_hidden_states=True))
+            attention_mask = inputs["attention_mask"].cpu().numpy()
+            for i, target_word in enumerate(target_words):
+                # Hermes' pad ID differs from its EOS ID. Use the real mask,
+                # including left padding, rather than neuralset's EOS-based _pad_id.
+                token_indices = np.flatnonzero(attention_mask[i])
+                if not token_indices.size:
+                    raise ValueError("No unpadded tokens for word embeddings")
+                start, stop = int(token_indices[0]), int(token_indices[-1]) + 1
+                yield word_embedding(self, states, i, start, stop, target_word, context[i])
+            del states, inputs
+            if self.device == "accelerate" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    def prefix_chains(events):
+        chain = []
+        previous = ""
+        for event in events:
+            context = getattr(event, "context", "")
+            if chain and (not previous or not context or not context.startswith(previous)):
+                yield chain
+                chain = []
+            chain.append(event)
+            previous = context
+        if chain:
+            yield chain
+
+    def _get_data(self, events):
         device = "auto" if self.device == "accelerate" else self.device
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "cpu"
         with torch.no_grad():
-            for target_words, context in loader:
-                text = list(context if self.contextualized else target_words)
-                if not all(text):
-                    raise ValueError("Empty text or context for word embeddings")
+            if not TRIBE_TEXT_SINGLE_PASS or not self.contextualized:
+                yield from get_batched_data(self, events, device)
+                return
+            fallback = []
+            for chain in prefix_chains(events):
+                if len(chain) == 1:
+                    fallback.extend(chain)
+                    continue
+                longest = chain[-1].context
                 inputs = self.tokenizer(
-                    text, add_special_tokens=False, return_tensors="pt",
-                    padding=True, truncation=True,
-                ).to(device)
-                outputs = self.model(**inputs, output_hidden_states=True)
-                states = (outputs.hidden_states if "hidden_states" in outputs
-                          else outputs.encoder_hidden_states + outputs.decoder_hidden_states)
-                attention_mask = inputs["attention_mask"].cpu().numpy()
-                for i, target_word in enumerate(target_words):
-                    # Hermes' pad ID differs from its EOS ID. Use the real mask,
-                    # including left padding, rather than neuralset's EOS-based _pad_id.
-                    token_indices = np.flatnonzero(attention_mask[i])
-                    if not token_indices.size:
-                        raise ValueError("No unpadded tokens for word embeddings")
-                    start, stop = int(token_indices[0]), int(token_indices[-1]) + 1
-                    if self.contextualized:
-                        prefix = context[i][: -len(target_word)].rstrip()
-                        n_prefix = len(self.tokenizer.encode(prefix, add_special_tokens=False)) if prefix else 0
-                        start = max(start, stop - max(1, stop - start - n_prefix))
-                    word_state = torch.stack([layer[i, start:stop].cpu() for layer in states])
-                    out = self._aggregate_tokens(word_state).cpu().numpy()
-                    if not self.cache_all_layers and self.cache_n_layers is None:
-                        out = self._aggregate_layers(out)
-                    if np.isnan(out).any():
-                        raise ValueError("NaN in word embeddings")
-                    yield out
-                del states, outputs, inputs, word_state
+                    [longest], add_special_tokens=False, return_tensors="pt",
+                    padding=False, truncation=False,
+                )
+                chain_ids = inputs["input_ids"][0].tolist()
+                # shortcut: Raise the 4096-token limit when longer inputs are needed and GPU memory is verified.
+                if not chain_ids or len(chain_ids) > min(4096, self.tokenizer.model_max_length):
+                    fallback.extend(chain)
+                    continue
+                if fallback:
+                    yield from get_batched_data(self, fallback, device)
+                    fallback.clear()
+
+                inputs = inputs.to(device)
+                states = hidden_states(self.model(**inputs, output_hidden_states=True))
+                results = []
+                for event in chain:
+                    ids = (chain_ids if event.context == longest else
+                           self.tokenizer.encode(event.context, add_special_tokens=False))
+                    if ids and ids == chain_ids[:len(ids)]:
+                        results.append(word_embedding(self, states, 0, 0, len(ids), event.text, event.context))
+                    else:
+                        results.append(None)
+                del states, inputs
                 if self.device == "accelerate" and torch.cuda.is_available():
                     torch.cuda.empty_cache()
+                for event, out in zip(chain, results):
+                    if out is None:
+                        yield from get_batched_data(self, [event], device)
+                    else:
+                        yield out
+                del results
+            if fallback:
+                yield from get_batched_data(self, fallback, device)
+
+    if hasattr(HuggingFaceText._get_data.fget, "item_uid"):
+        from contextvars import ContextVar
+
+        from exca import MapInfra
+
+        # Exca shuffles cache misses. Restore caller order just before local text
+        # extraction so prefix chains survive and the cache still pairs each result with its event.
+        text_order = ContextVar("pitchcheck_text_order", default=None)
+        map_events = MapInfra._method_override_futures
+        store_events = MapInfra._call_and_store
+
+        def map_in_text_order(self, items):
+            if (not TRIBE_TEXT_SINGLE_PASS or self.cluster is not None
+                    or getattr(self._infra_method, "method", None) is not _get_data
+                    or not self._obj.contextualized):
+                return map_events(self, items)
+            token = text_order.set({id(event): index for index, event in enumerate(items)})
+            try:
+                return map_events(self, items)
+            finally:
+                text_order.reset(token)
+
+        def store_in_text_order(self, items, use_cache_dict=True):
+            order = text_order.get()
+            if order is not None and getattr(self._infra_method, "method", None) is _get_data:
+                items = sorted(items, key=lambda event: order[id(event)])
+            return store_events(self, items, use_cache_dict=use_cache_dict)
+
+        MapInfra._method_override_futures = map_in_text_order
+        MapInfra._call_and_store = store_in_text_order
 
     HuggingFaceText._get_data.fget.method = _get_data
     HuggingFaceText._pitchscore_accelerate_patched = True

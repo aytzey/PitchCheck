@@ -389,6 +389,7 @@ inventing another option's limitations, or assuming unstated units.
 | `TRIBE_MODEL_ID` | `facebook/tribev2` | Model identifier |
 | `TRIBE_TEXT_BATCH_SIZE` | `auto` | Batch 1 on sub-10GB GPUs |
 | `TRIBE_TEXT_INPUT_MODE` | `direct` | `direct` skips TTS/WhisperX |
+| `TRIBE_TEXT_SINGLE_PASS` | `1` | Reuse causal text features across word prefixes. Set to `0`, `false`, or `off` to restore legacy extraction. |
 | `TRIBE_MAX_SCORE_CONCURRENCY` | `1` | Keep at 1 on local GPUs |
 | `TRIBE_OOM_FALLBACK_TEXT_DEVICE` | `none` | Optional retry devices after the bounded CUDA batch-1 retry; CPU/offload can take much longer |
 | `TRIBE_ACCELERATE_MAX_GPU_MEMORY_GB` | `auto` | GPU memory cap for Accelerate offload |

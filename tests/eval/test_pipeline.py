@@ -96,6 +96,13 @@ def test_ninety_seconds_fails_even_when_all_attempts_are_faster(run):
     assert not pipeline.evaluate(run)["checks"]["e"]["passed"]
 
 
+def test_refine_latency_gate_includes_450_words(run):
+    row = run["cases"][CASE_ID]
+    row["input"]["message"] = " ".join(["example"] * 450)
+    row["refine"]["seconds"] = 90
+    assert pipeline.evaluate(run)["checks"]["e"]["failures"] == {f"{CASE_ID}/refine": 90}
+
+
 @pytest.mark.parametrize("step", ["report", "writer", "plan", "editor"])
 def test_non_anthropic_model_fails(run, step):
     stored = run["cases"][CASE_ID]
@@ -124,11 +131,12 @@ def fake_refine(case):
         "refined_message": candidates[0], "model": "anthropic/fake-writer",
         "decision_strategy": {
             "model": "anthropic/fake-planner",
-            "baseline": {"id": "original", "message": source},
+            "baseline": {"id": "original", "message": source, "model_id": "fixture", "mode": "mock", "neural_score": 50},
             "choices": {"objection": "unknown", "relationship": "unknown", "angle": "direct", "tone": "casual"},
             "instructions": ["Use the stored experimental plan."],
             "creative_brief": {
                 "candidate_moves": {"c1": "plain_ask", "c2": "decision_question", "c3": "existing_evidence"},
+                "candidate_roles": {"c1": "Make a direct offer.", "c2": "Lead with the decision."},
                 "structural_experiment": {"objective": "opening", "baseline_features": {"opening": 0.5},
                                           "instruction": "Use the saved measurement for the opening."},
             },
@@ -140,6 +148,46 @@ def fake_refine(case):
             ],
         },
     }
+
+
+@pytest.mark.parametrize("missing_plan", [False, True])
+def test_replay_refine_reuses_source_evidence_for_new_messages(monkeypatch, missing_plan):
+    case = pipeline.load_cases()[0]
+    body = fake_refine(case)
+    input_used = {**case, "must_keep": []}
+    row = {"input": input_used, "answers": [], "refine": {"attempts": [{"body": body}]}}
+    plan = body["decision_strategy"]
+    if missing_plan:
+        row["refine"]["attempts"][0]["body"] = "gateway timeout"
+        row["scores"] = [{"attempts": [{"body": {"report": {
+            "fmri_output": {"segments": 3}, "robustness": {"neural_score": 50},
+        }}}]}]
+
+    def planner(message, persona, platform, baseline, answers):
+        assert missing_plan and baseline["segments"] == 3 and baseline["message"] == message
+        return {**plan, "plan_call": {"seconds": 1}}
+
+    def writer(*args, **kwargs):
+        assert kwargs["decision_strategy"]["baseline"] == plan["baseline"]
+        return {"candidates": fake_drafts(case), "writer_call": {"seconds": 2}, "decision_strategy": plan}
+
+    def editor(*args, **kwargs):
+        measurements = args[-2]
+        assert [item["message"] for item in measurements] == [case["message"], *fake_drafts(case)]
+        assert all(item["neural_score"] == 50 for item in measurements)
+        assert kwargs["include_validator_verdicts"]
+        return {"refined_message": case["message"], "tribe_guidance": {
+            "selected_id": "original", "improved": False, "selection_reason": "insufficient_gain_original_retained",
+            "review_call": {"seconds": 3}, "evaluations": [],
+        }}
+
+    monkeypatch.setattr(pipeline.llm_layer, "plan_tribe_refinement", planner)
+    monkeypatch.setattr(pipeline.llm_layer, "refine_pitch_message", writer)
+    monkeypatch.setattr(pipeline.llm_layer, "select_tribe_refinement", editor)
+    result = pipeline.replay_refinement(case, row)
+    assert result["selected_id"] == "original" and result["distinct"]
+    assert ("plan_call" in result) is missing_plan
+    assert result["review_call"]["seconds"] == 3
 
 
 def test_cli_end_to_end_with_loopback_server_and_fake_writer(tmp_path, monkeypatch, capsys):

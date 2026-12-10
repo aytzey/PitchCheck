@@ -94,7 +94,7 @@ TOOL_DEFINITIONS = {
     "pitch_refine": (PitchArgs, "Have the server write three drafts using only supplied facts, measure them and select. "
                                 "Expect tens of seconds to minutes. Missing facts are omitted."),
     "pitch_brief": (PitchArgs, "Measure and plan a rewrite. Return the server writer's exact prompts, strategy, "
-                               "length band and rules. No drafts are written. Usually tens of seconds."),
+                               "length band and rules as JSON text. No drafts are written. Usually tens of seconds."),
     "pitch_measure": (MeasureArgs, "Submit one to three complete drafts in c1/c2/c3 order. Get per-draft measurements, "
                                    "validator and editor verdicts and the same selection policy as pitch_refine. "
                                    "Pass brief_job_id to reuse a matching brief. Expect tens of seconds to minutes."),
@@ -117,8 +117,9 @@ def _json(data: dict) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def _tool_result(payload: dict, *, error: bool = False) -> dict:
-    return {"content": [{"type": "text", "text": _json(payload)}], "structuredContent": payload,
+def _tool_result(payload: dict, *, error: bool = False, text_only: bool = False) -> dict:
+    return {"content": [{"type": "text", "text": _json(payload)}],
+            **({"structuredContent": payload} if not text_only else {}),
             **({"isError": True} if error else {})}
 
 
@@ -231,7 +232,7 @@ class McpJobs:
         if job.status == "failed":
             return _tool_error(job.reason, **fields)
         if job.status == "done":
-            return _tool_result({**fields, "caveat": CAVEAT, **job.result})
+            return _tool_result({**fields, "caveat": CAVEAT, **job.result}, text_only=job.tool == "pitch_brief")
         positions = [item.id for item in self.jobs.values() if item.status == "queued"]
         position = positions.index(job.id) + 1 if job.status == "queued" else None
         return _tool_result({**fields, "caveat": CAVEAT, "position": position, "reason": job.reason})
@@ -244,6 +245,9 @@ class McpJobs:
                 job.result = await self._execute(job, args)
             except Exception as exc:
                 reason = exc.reason if isinstance(exc, PitchError) and exc.reason in ERRORS else "internal_error"
+                if reason == "internal_error":
+                    LOGGER.warning("mcp token=%s tool=%s job=%s reason=%s error=%s",
+                                   job.owner.name, job.tool, job.id, reason, type(exc).__name__)
                 job.transition("failed", reason)
             else:
                 job.transition("done", job.result.get("reason"))
@@ -310,13 +314,9 @@ class McpJobs:
                                 include_validator_verdicts=True)
         guidance = result["tribe_guidance"]
         job.models["editor"] = guidance["quality_model"]
-        output = _compact_selection(guidance)
+        output = _compact_selection(guidance, include_messages=job.tool == "pitch_refine")
         if job.tool == "pitch_refine":
             output["refined_message"] = result["refined_message"]
-            output["candidates"] = [
-                {key: row[key] for key in ("id", "eligible", "neural_score", "context_score", "issues")}
-                for row in output["candidates"]
-            ]
         return output
 
 
@@ -324,12 +324,13 @@ def _compact_report(report: dict, platform: str) -> dict:
     robustness = report.get("robustness") or {}
     return {
         "report": {
-            "persuasion_score": report["persuasion_score"], "verdict": report["verdict"][:180],
-            "narrative": report.get("narrative", "")[:400],
-            "strengths": [item[:140] for item in report.get("strengths", [])[:3]],
-            "risks": [item[:140] for item in report.get("risks", [])[:3]],
-            "top_moves": [{key: move[key][:120] for key in ("title", "do", "because") if key in move}
-                          for move in report.get("top_moves", [])[:3]],
+            "persuasion_score": report["persuasion_score"], "verdict": report["verdict"],
+            "narrative": report.get("narrative", ""),
+            "strengths": report.get("strengths", []), "risks": report.get("risks", []),
+            "top_moves": [{key: move[key] for key in ("title", "do", "because", "principle") if key in move}
+                          for move in report.get("top_moves", [])],
+            "breakdown": {row["key"]: row["score"] for row in report.get("breakdown", [])},
+            "context_fit": report.get("context_fit"),
             "platform": platform,
         },
         "reason": robustness.get("llm_failure_reason"),
@@ -341,7 +342,7 @@ def _measurement_summary(row: dict) -> dict:
             "axes": {key: axis["score"] for key, axis in row["neuro_axes"].items()}}
 
 
-def _compact_selection(guidance: dict) -> dict:
+def _compact_selection(guidance: dict, *, include_messages: bool = False) -> dict:
     rows = guidance["evaluations"]
     source_words = len(rows[0]["message"].split())
     candidates = [{
@@ -349,7 +350,8 @@ def _compact_selection(guidance: dict) -> dict:
         "selection_score": row["selection_score"], "eligible": row["eligible"], "validators": row["validators"],
         "editor_checks": row["editor_checks"],
         "comparison": {**row["comparison"], "word_count_delta": len(row["message"].split()) - source_words},
-        "issues": [issue[:140] for issue in row["issues"][:5]],
+        "issues": row["issues"],
+        **({"message": row["message"]} if include_messages else {}),
         **({"context_rejection": row["context_rejection"]} if "context_rejection" in row else {}),
     } for row in rows[1:]]
     source_stays = guidance["selected_id"] == "original"

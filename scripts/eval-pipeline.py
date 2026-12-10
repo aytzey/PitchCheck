@@ -2,6 +2,7 @@
 """Run and judge PitchCheck's fixed synthetic evaluation."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
@@ -27,6 +28,7 @@ from tribe_service.errors import PitchError
 REPEAT_CASES = {"tr-disliked-invitation", "en-b2b-offer", "tr-tour-agency"}
 MAX_SPREAD = 5
 SHORT_WORDS = 250
+REFINE_WORDS = 450
 MAX_SECONDS = 90
 MIN_A_OR_TIE = 8
 BLIND_SEED = 20261210
@@ -353,7 +355,7 @@ def evaluate(run):
             else:
                 invalid = None if selected and not body.get("needs_clarification") else "missing_selected_rewrite"
             inspect_request(record, name, invalid)
-            if len(case["message"].split()) <= SHORT_WORDS:
+            if len(case["message"].split()) <= (REFINE_WORDS if endpoint == "refine" else SHORT_WORDS):
                 seconds = (record or {}).get("seconds")
                 if isinstance(seconds, (int, float)) and math.isfinite(seconds) and seconds >= 0:
                     latencies[endpoint].append(seconds)
@@ -374,7 +376,7 @@ def evaluate(run):
         "b": f"selected text has zero violating cases out of {total}",
         "c": f"all {total} cases have three distinct rewrites",
         "d": f"score spread ≤ {MAX_SPREAD} points for each three-score repeat",
-        "e": f"every score/refine for sources up to {SHORT_WORDS} words took < {MAX_SECONDS} s",
+        "e": f"score up to {SHORT_WORDS} words and refine up to {REFINE_WORDS} words took < {MAX_SECONDS} s",
         "f": "all exposed served LLM models start with anthropic/",
     }
     return {
@@ -415,7 +417,7 @@ def summarize(out, summary):
     lines += ["", "## Score spread", ""]
     for case_id, spread in summary["score_spreads"].items():
         lines.append(f"- {case_id} · {format_value(spread)} points")
-    lines += ["", "## Requests up to 250 words", "", "| Endpoint | Count | Median s | Max s |",
+    lines += ["", "## REST timing", "", "| Endpoint | Count | Median s | Max s |",
               "| --- | ---: | ---: | ---: |"]
     for endpoint, stats in summary["latency"].items():
         lines.append(timing_line(endpoint, stats))
@@ -496,6 +498,70 @@ def replay_writer(case, row, model, api_key):
 
 def quote(text):
     return "\n".join(f"> {line}" for line in text.splitlines())
+
+
+def replay_refinement(case, row):
+    """Replay the LLM steps. Freeze source TRIBE evidence across all new text IDs."""
+    inputs = tuple(case[key] for key in ("message", "persona", "platform"))
+    if any(row.get("input", {}).get(key) != case[key] for key in ("message", "persona", "platform")):
+        return {"reason": "mismatched_stored_input"}
+    plan = mapping(response_body(row.get("refine")).get("decision_strategy"))
+    baseline = mapping(plan.get("baseline"))
+    if baseline and (baseline.get("id"), baseline.get("message")) != ("original", inputs[0]):
+        return {"reason": "mismatched_stored_measurement"}
+    answers = row["answers"]
+    result = {"candidates": []}
+    try:
+        if not baseline:
+            # A failed refine (e.g. edge timeout) can still have a successful source score.
+            scores = row.get("scores", [])
+            report = mapping(response_body(scores[0] if scores else None).get("report"))
+            if not report.get("fmri_output") or "neural_score" not in mapping(report.get("robustness")):
+                return {"reason": "missing_stored_measurement"}
+            baseline = {**report["fmri_output"], "id": "original", "message": inputs[0],
+                        "neural_score": report["robustness"]["neural_score"], "model_id": "stored_score", "mode": "model"}
+            plan = llm_layer.plan_tribe_refinement(*inputs, baseline, answers)
+            result["plan_call"] = plan["plan_call"]
+        written = llm_layer.refine_pitch_message(*inputs, clarification_answers=answers,
+                                                 force_rewrite=True, decision_strategy=plan)
+        drafts = written["candidates"]
+        result.update(candidates=drafts, writer_call=written["writer_call"],
+                      distinct=distinct_candidates(inputs[0], drafts),
+                      violations=[text_violations(draft, case, answers) for draft in drafts])
+        measurements = [baseline, *(dict(baseline, id=f"c{index}", message=draft)
+                                    for index, draft in enumerate(drafts, 1))]
+        selected = llm_layer.select_tribe_refinement(*inputs, None, written, measurements, answers,
+                                                      include_validator_verdicts=True)
+        guidance = selected["tribe_guidance"]
+        result.update({key: guidance[key] for key in ("selected_id", "improved", "selection_reason", "review_call")})
+        result["selected_violations"] = text_violations(selected["refined_message"], case, answers)
+        result["reviews"] = [{key: evaluated[key] for key in
+                              ("id", "eligible", "issues", "editor_checks", "selection_score")}
+                             for evaluated in guidance["evaluations"]]
+    except PitchError as exc:
+        result["reason"] = exc.reason
+    return result
+
+
+def replay_refine(out):
+    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("Set OPENROUTER_API_KEY for the Anthropic BYOK account.")
+    cases = load_cases()
+    rows = read_json(out / "run.json")["cases"]
+
+    def run(case):
+        result = replay_refinement(case, rows.get(case["id"], {}))
+        print(case["id"], result.get("selected_id", result.get("reason")), flush=True)
+        return result
+
+    with patch.multiple(llm_layer, OPENROUTER_API_KEY=api_key, OPENROUTER_MAX_RETRIES=0,
+                        OPENROUTER_REFINER_MODEL=llm_layer.DEFAULT_MODEL,
+                        OPENROUTER_DECISION_MODEL=llm_layer.DEFAULT_MODEL, OPENROUTER_REASONING_EFFORT=""), \
+            ThreadPoolExecutor(max_workers=3) as pool:
+        results = dict(zip((case["id"] for case in cases), pool.map(run, cases)))
+    write_json(out / "replay-refine.json", redact(results, {api_key}))
+    return int(any(row.get("reason") or row["selected_violations"] or not row["distinct"] for row in results.values()))
 
 
 def writer_ab(out, model_a, model_b):
@@ -625,7 +691,8 @@ def main(argv=None):
     run_parser = commands.add_parser("run", help="Store responses from the authenticated pipeline")
     run_parser.add_argument("--base-url", required=True)
     run_parser.add_argument("--out", type=Path, default=argparse.SUPPRESS)
-    handlers = {"check": check, "writer-ab": writer_ab, "judge-sheet": judge_sheet, "score-judge": score_judge}
+    handlers = {"check": check, "writer-ab": writer_ab, "replay-refine": replay_refine,
+                "judge-sheet": judge_sheet, "score-judge": score_judge}
     for name in handlers:
         command = commands.add_parser(name)
         command.add_argument("run_dir", type=Path)

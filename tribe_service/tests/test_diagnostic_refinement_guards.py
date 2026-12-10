@@ -80,7 +80,7 @@ def test_refine_context_floor_cannot_be_bought_with_neural_utility(monkeypatch, 
                         "intent_preserved": True, "recipient_respected": True, "voice_preserved": True, "issues": [],
                         "context_fit": {key: context for key in llm_layer.CONTEXT_FIT_KEYS}})
     monkeypatch.setattr(llm_layer, "_jev_refinement_reviews", lambda *args: (reviews, {"choice": "c1"}, {"served_model": "offline"}))
-    monkeypatch.setattr(llm_layer, "_review_refinements", lambda *args: (reviews, None, {"served_model": "offline"}))
+    monkeypatch.setattr(llm_layer, "_review_refinements", lambda *args, **kwargs: (reviews, None, {"served_model": "offline"}))
     result = {"model": "offline", **({"decision_strategy": {"creative_brief": {}}} if jev else {})}
     selected = llm_layer.select_tribe_refinement(message, "A buyer reviewing the comparison", "email", [], result, rows)
     guidance = selected["tribe_guidance"]

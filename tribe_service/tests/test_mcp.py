@@ -399,7 +399,8 @@ def test_raw_brief_matches_writer_and_measure_reuses_plan(client, pipeline):
     brief = call(client, "pitch_brief", INPUT)
     assert scores == [SOURCE]
     assert [step[0] for step in steps] == ["refinement_plan"]
-    assert brief["length_band"]["min_words"] <= len(SOURCE.split()) <= brief["length_band"]["max_words"]
+    assert brief["length_band"] == {"min_words": 5, "max_words": 25}
+    assert brief["length_target"] == {"min_words": 5, "max_words": 15}
     assert brief["validators"] == llm_layer.REFINE_DETERMINISTIC_RULES
     assert brief["models"]["planner"] == MODEL
     raw = call(client, "pitch_measure", {**INPUT, "candidates": DRAFTS, "brief_job_id": brief["job_id"]})
@@ -431,6 +432,22 @@ def test_raw_brief_matches_writer_and_measure_reuses_plan(client, pipeline):
     assert refined["selection"] == raw["selection"]
     assert refined["models"]["writer"] == MODEL
     assert len(json.dumps(refined).encode()) < 6000
+
+
+@pytest.mark.parametrize("source_words,draft_words,eligible,reason", [
+    (20, 34, True, "within_length_band"),
+    (20, 36, False, "length_out_of_band"),
+    (425, 330, False, "length_out_of_band"),
+])
+def test_raw_measure_enforces_length_acceptance(client, source_words, draft_words, eligible, reason):
+    raw = call(client, "pitch_measure", {
+        **INPUT, "message": " ".join(["please"] * source_words),
+        "candidates": [" ".join(["please"] * draft_words)],
+    })
+    candidate = raw["candidates"][0]
+    assert candidate["eligible"] is eligible
+    assert candidate["validators"]["length"] == {"passed": eligible, "reason": reason}
+    assert raw["selection"]["source_stays"] is (not eligible)
 
 
 def test_raw_measure_rejects_a_model_approved_draft_that_drops_a_name(client, pipeline):

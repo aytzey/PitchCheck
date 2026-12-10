@@ -1393,6 +1393,20 @@ def test_jev_first_pass_preserves_contract_with_legacy_trace_diagnostics(monkeyp
     assert all(not row['comparison']['available'] for row in proof['evaluations'])
 
 
+@pytest.mark.parametrize("words,target,acceptance", [
+    (5, (1, 10), (1, 20)),
+    (20, (15, 25), (15, 35)),
+    (53, (43, 63), (43, 69)),
+    (250, (200, 300), (200, 325)),
+    (425, (340, 510), (340, 553)),
+])
+def test_refine_length_bounds(words, target, acceptance):
+    from tribe_service import llm_layer
+
+    assert llm_layer._refine_target_length_bounds(words) == target
+    assert llm_layer._refine_acceptance_length_bounds(words) == acceptance
+
+
 @pytest.mark.parametrize("planned", [False, True])
 @pytest.mark.parametrize("score,material_failure,expected", [
     (50, None, "original"),

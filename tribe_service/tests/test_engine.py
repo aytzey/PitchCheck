@@ -154,18 +154,31 @@ class TestScoreText:
             engine._score_text_once("A valid feature-cache failure test", retry_index=0)
         assert not cache
 
-    @pytest.mark.parametrize("padding_side", ["left", "right"])
-    def test_target_token_copy_uses_mask_with_distinct_pad_eos_ids(self, monkeypatch, padding_side):
+    @pytest.fixture
+    def patched_text_feature(self, monkeypatch):
         torch = pytest.importorskip("torch")
         text = pytest.importorskip("neuralset.extractors.text")
+        from exca import MapInfra
         from tribe_service import engine
-        original = text.HuggingFaceText._get_data.fget.method
-        monkeypatch.setattr(text.HuggingFaceText._get_data.fget, "method", original)
-        monkeypatch.setattr(text.HuggingFaceText, "_load_model", text.HuggingFaceText._load_model)
-        monkeypatch.setattr(text.HuggingFaceText, "_pitchscore_accelerate_patched", False, raising=False)
+
+        feature_class = text.HuggingFaceText
+        original = feature_class._get_data.fget.method
+        for obj, attr in [
+            (feature_class._get_data.fget, "method"),
+            (feature_class, "_load_model"),
+            (MapInfra, "_method_override_futures"),
+            (MapInfra, "_call_and_store"),
+        ]:
+            monkeypatch.setattr(obj, attr, getattr(obj, attr))
+        monkeypatch.setattr(feature_class, "_pitchscore_accelerate_patched", False, raising=False)
         monkeypatch.setenv("HF_HUB_OFFLINE", "0")
         engine._patch_neuralset_hf_text_runtime()
-        optimized = text.HuggingFaceText._get_data.fget.method
+        return torch, feature_class, original
+
+    @pytest.mark.parametrize("padding_side", ["left", "right"])
+    def test_target_token_copy_uses_mask_with_distinct_pad_eos_ids(self, patched_text_feature, padding_side):
+        torch, feature_class, original = patched_text_feature
+        optimized = feature_class._get_data.fget.method
 
         class Inputs(dict):
             def to(self, _):
@@ -206,6 +219,102 @@ class TestScoreText:
         eos_events = [SimpleNamespace(text="<eos>", context=""), SimpleNamespace(text="three real tokens", context="")]
         eos_state = list(optimized(feature, eos_events))[0]
         np.testing.assert_array_equal(eos_state, np.array([[128039 + layer] * 3 for layer in range(4)]))
+
+    @pytest.fixture
+    def causal_text_feature(self, patched_text_feature):
+        torch, feature_class, _ = patched_text_feature
+
+        class Inputs(dict):
+            def to(self, _):
+                return self
+
+        class Tokenizer:
+            model_max_length = 8192
+
+            def encode(self, value, *, add_special_tokens):
+                assert not add_special_tokens
+                # Standalone "blue!" merges, but the merge disappears before a space.
+                return [500] if value == "red blue!" else [ord(char) for char in value]
+
+            def __call__(self, texts, *, add_special_tokens, return_tensors, padding, truncation):
+                assert return_tensors == "pt"
+                rows = [self.encode(value, add_special_tokens=add_special_tokens) for value in texts]
+                if truncation:
+                    rows = [row[-self.model_max_length:] for row in rows]
+                width = max(map(len, rows))
+                masks = [[1] * len(row) + [0] * (width - len(row)) for row in rows]
+                rows = [row + [0] * (width - len(row)) if padding else row for row in rows]
+                return Inputs(input_ids=torch.tensor(rows), attention_mask=torch.tensor(masks))
+
+        class Model:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, input_ids, attention_mask, *, output_hidden_states):
+                assert output_hidden_states
+                self.calls.append(tuple(attention_mask.sum(dim=1).tolist()))
+                cumulative = (input_ids * attention_mask).cumsum(dim=1).float()
+                states = tuple(torch.stack((cumulative + layer, cumulative * (layer + 1)), dim=-1)
+                               for layer in range(3))
+                return type("Outputs", (dict,), {"hidden_states": states})(hidden_states=states)
+
+        feature = SimpleNamespace(batch_size=1, device="cpu", contextualized=True, tokenizer=Tokenizer(),
+                                  model=Model(), cache_all_layers=True, cache_n_layers=None,
+                                  _aggregate_tokens=lambda value: value.mean(dim=1),
+                                  _aggregate_layers=lambda value: value.mean(axis=0))
+        return feature_class, feature
+
+    @pytest.mark.parametrize(("texts", "model_max_length", "expected_calls"), [
+        (["red blue green"], 8192, [(14,)]),
+        (["red blue green", "orange purple white"], 8192, [(14,), (19,)]),
+        (["red blue! green"], 8192, [(15,), (1,)]),
+        (["red " + "a" * 4093 + " end"], 8192, [(3,), (4097,), (4101,)]),
+        (["red blue green"], 10, [(3,), (8,), (10,)]),
+    ])
+    def test_text_single_pass_matches_legacy(self, monkeypatch, causal_text_feature,
+                                             texts, model_max_length, expected_calls):
+        from tribe_service import engine
+
+        text_feature_class, feature = causal_text_feature
+        feature.tokenizer.model_max_length = model_max_length
+        events = []
+        for text in texts:
+            context = ""
+            for word in text.split():
+                context = f"{context} {word}" if context else word
+                events.append(SimpleNamespace(text=word, context=context))
+
+        get_data = text_feature_class._get_data.fget.method
+        monkeypatch.setattr(engine, "TRIBE_TEXT_SINGLE_PASS", False)
+        legacy = list(get_data(feature, events))
+        assert len(feature.model.calls) == len(events)
+        feature.model.calls.clear()
+        monkeypatch.setattr(engine, "TRIBE_TEXT_SINGLE_PASS", True)
+        single_pass = list(get_data(feature, events))
+        assert feature.model.calls == expected_calls
+        for expected, actual in zip(legacy, single_pass, strict=True):
+            assert expected.dtype == actual.dtype
+            np.testing.assert_array_equal(expected, actual)
+
+    def test_text_single_pass_uses_caller_order_through_exca(self, monkeypatch, tmp_path, causal_text_feature):
+        from tribe_service import engine
+
+        text_feature_class, fake = causal_text_feature
+        monkeypatch.setattr(text_feature_class, "_REPOS", ["openai-community/gpt2"])
+        feature = text_feature_class(device="cpu", batch_size=1, infra={"folder": tmp_path})
+        feature._model = fake.model
+        feature._tokenizer = fake.tokenizer
+        events = [SimpleNamespace(text=word, context=context) for word, context in
+                  [("red", "red"), ("blue", "red blue"), ("green", "red blue green")]]
+        monkeypatch.setattr(engine, "TRIBE_TEXT_SINGLE_PASS", True)
+        monkeypatch.setattr(np.random, "shuffle", lambda items: items.reverse())
+        expected = list(text_feature_class._get_data.fget.method(feature, events))
+        fake.model.calls.clear()
+        actual = list(feature._get_data(events))
+        assert fake.model.calls == [(14,)]
+        for before, after in zip(expected, actual, strict=True):
+            np.testing.assert_array_equal(before, after)
+
     def test_offline_text_model_check_uses_only_existing_cached_config(self, monkeypatch):
         from tribe_service import engine
         text, hub = ModuleType("neuralset.extractors.text"), ModuleType("huggingface_hub")

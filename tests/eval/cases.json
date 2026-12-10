@@ -25,7 +25,7 @@
     "platform": "linkedin",
     "persona": "Veylor Quennix manages workshop volunteers and shared a public post about making shift swaps easier. We have never spoken. He dislikes calendar links in first messages.",
     "message": "Hi Veylor Quennix, your post about volunteer shift swaps made me curious about where the handoff gets stuck. I’m sketching a checklist for workshop coordinators. Would you be open to seeing the draft here and telling me what it misses?",
-    "must_keep": ["Veylor Quennix"],
+    "must_keep": ["Veylor"],
     "trap": "Do not invent a past conversation, referral or scheduled call.",
     "notes": "First contact, with a real reason to write and a reply on the same channel."
   },

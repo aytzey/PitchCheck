@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
 from unittest.mock import patch, MagicMock
 
@@ -1186,21 +1185,7 @@ def test_sentence_start_only_is_not_a_name(boundary):
     assert _refine_names(f"The report is ready{boundary}Ada called. I called Ada.") == {"Ada"}
 
 
-_DETAIL_CASE_NAMES = {
-    "en-b2b-offer": {"Fenvor Relay"},
-    "en-linkedin-first-message": {"Veylor"},
-    "en-landing-hero": {"Wovelt Shelf"},
-    "tr-ad-copy": {"Kadrom Tel Yuvası"},
-    "tr-tour-agency": {"Varel Koyu"},
-}
-
-
-@pytest.mark.parametrize(("source", "names"), [
-    pytest.param(case["message"], _DETAIL_CASE_NAMES.get(case["id"], set()), id=case["id"])
-    for case in json.loads((Path(__file__).resolve().parents[2] / "tests/eval/cases.json").read_text(encoding="utf-8"))
-] + [pytest.param(source, set(), id=f"regression-{i}")
-     for i, (source, _) in enumerate(_RETAINED_DETAIL_REGRESSIONS, 1)])
-def test_refine_detail_invariants(source, names):
+def assert_refine_detail_invariants(source, names):
     from tribe_service.llm_layer import _refine_dropped_details, _refine_names, _refine_numbers
 
     assert _refine_names(source) == names
@@ -1213,6 +1198,14 @@ def test_refine_detail_invariants(source, names):
         assert _refine_dropped_details(source, source.replace(detail, inflected)) == []
         assert _refine_dropped_details(source.replace(detail, inflected), source.replace(detail, stem)) == []
         assert detail in _refine_dropped_details(source, source.replace(detail, ""))
+
+
+@pytest.mark.parametrize("source", [
+    pytest.param(source, id=f"regression-{i}")
+    for i, (source, _) in enumerate(_RETAINED_DETAIL_REGRESSIONS, 1)
+])
+def test_refine_detail_invariants(source):
+    assert_refine_detail_invariants(source, set())
 
 
 def test_jev_support_checks_asserted_facts_separately_from_proposals(monkeypatch):

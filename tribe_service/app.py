@@ -510,6 +510,7 @@ async def refine_pitch(request: PitchRefineRequest, _: str = Depends(require_aut
                 select_tribe_refinement, request.message, request.persona, request.platform,
                 request.suggestions, result, measurements,
                 [item.model_dump() for item in request.clarification_answers],
+                include_validator_verdicts=True,
                 lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS,
             )
         return PitchRefineResponse(**result).model_dump()

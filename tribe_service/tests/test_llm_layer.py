@@ -1119,6 +1119,46 @@ def test_concrete_time_claim_is_not_authorized_by_a_generic_invitation():
         assert _refine_concrete_details(reference) == {'bu gece'}
 
 
+@pytest.mark.parametrize(("source", "draft", "dropped"), [
+    ("The offer is $2,400.50 for 30 days with 12% off.",
+     "For 30 days the offer is 2.400,50 USD with a %12 discount.", []),
+    ("Buluşma 08.30. Ücret 2.750 TL.", "Saat 8:30, ücret ₺2 750.", []),
+    ("The deposit is €1.234,00.", "The deposit is 1,234 EUR.", []),
+    ("The offer is USD2400 with 12 percent off.", "USD 2,400 with %12 off.", []),
+    ("The briefing is at 8:30 PM.", "The briefing is at 20:30.", []),
+    ("The briefing is at 8:30 PM.", "The briefing is at 8:30 AM.", ["8:30 PM"]),
+    ("The offer is $80 with 12% off.", "The offer is 80 EUR with 12 off.", ["$80", "12%"]),
+    ("The cost is $1,250. The briefing starts at 08.30.",
+     "The cost is $125. The briefing starts at 08:03.", ["$1,250", "08.30"]),
+    ("We can talk this week, or meet on Friday.", "We can meet this week.", ["friday"]),
+    ("Bu akşamki konsere gideriz.", "Bu akşam konsere gideriz.", []),
+    ("Buluşma 18 Mayıs'ta.", "Buluşma 18 Haziran'da.", ["mayıs"]),
+    ("Varel Koyu'ya uğrayıp Tınıkıranlar'ı dinleyelim.",
+     "VAREL KOYUNA gidip tınıkıranları dinleyelim.", []),
+    ("Varel Koyu’nda buluşalım.", "Varel Koyu'na gelir misin?", []),
+    ("Tınıkıranlar'ı canlı dinleyelim.", "Beraber konsere gidelim.", ["Tınıkıranlar"]),
+    ("Kablolarını Kadrom Tel Yuvası ile düzenle.", "Kadrom Tel Yuvası ile kablolarını düzenle.", []),
+    ("Hi Veylor Quennix, can we talk?", "Could we talk, Veylor?", []),
+    ("Merhaba Ayşe Demir, konuşabilir miyiz?", "Ayşe’ye bir sorum var.", []),
+    ("Hi Veylor Quennix, can we talk? I sent Veylor Quennix the file.",
+     "Hi Veylor, can we talk? I sent the file.", ["Veylor Quennix"]),
+    ("Hi Veylor Quennix, can we talk?", "Hello, could we talk?", ["Veylor"]),
+    ("Try Fenvor Relay.\n\nOn Tuesday, we can cover 18 queues.",
+     "We can cover 18 queues on Tuesday.", ["Fenvor Relay"]),
+    ('PROJECT UPDATE\n\nToday we can talk. I said, "Bring the notes."\n\nPlease call me.',
+     "We can talk today. Give me a call and bring the notes.", []),
+    ('Try "Fenvor Relay" for your next pilot.', "Try it for your next pilot.", ["Fenvor Relay"]),
+    ("I sent Ada the file.\n\nCan you ask her about it?", "I sent the file. Can you ask about it?", ["Ada"]),
+    ("I sent Ada the file.", "I sent it to Adaline.", ["Ada"]),
+])
+def test_refine_retained_details(source, draft, dropped):
+    from tribe_service.llm_layer import _refine_concrete_details, _refine_dropped_details
+
+    assert _refine_dropped_details(source, draft) == sorted(dropped)
+    if not dropped:
+        assert not _refine_concrete_details(draft, relative_to=source)
+
+
 def test_jev_support_checks_asserted_facts_separately_from_proposals(monkeypatch):
     from tribe_service import llm_layer
     measurements = [{'id': 'original', 'message': 'Birlikte yürüyüşe çıkar mısın?'},

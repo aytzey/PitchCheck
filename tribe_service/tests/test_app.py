@@ -479,14 +479,18 @@ class TestScore:
         assert measured == [original, *candidates]
         assert data["tribe_guidance"]["candidate_count"] == 3
         assert data["tribe_guidance"]["selected_id"] == "c2"
-        assert data["tribe_guidance"]["evaluations"][3]["eligible"] is False
+        rejected = data["tribe_guidance"]["evaluations"][3]
+        assert rejected["eligible"] is False
+        assert rejected["validators"]["retained_details"] == {
+            "passed": False, "reason": "dropped_detail", "details": ["Çilekeş"],
+        }
         # Same semantic judgment, different real-model evidence: selection must change.
         scores[candidates[0]], scores[candidates[1]] = 90, 20
         res = client.post("/refine", json=payload)
         assert res.json()["refined_message"] == candidates[0]
 
         # Even a mistaken critic cannot authorize invented calendar/resource facts.
-        fabricated = "Konser haftaya cuma, iki bilet aldım; benimle gelir misin?"
+        fabricated = "Çilekeş konseri haftaya cuma, iki bilet aldım; benimle gelir misin?"
         candidates[0] = fabricated
         scores[fabricated] = 99
         res = client.post("/refine", json=payload)

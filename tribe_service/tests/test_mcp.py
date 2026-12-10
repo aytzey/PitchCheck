@@ -433,6 +433,19 @@ def test_raw_brief_matches_writer_and_measure_reuses_plan(client, pipeline):
     assert len(json.dumps(refined).encode()) < 6000
 
 
+def test_raw_measure_rejects_a_model_approved_draft_that_drops_a_name(client, pipeline):
+    raw = call(client, "pitch_measure", {
+        **INPUT, "message": "Would you join me for coffee at Fenvor Relay after the review?",
+        "candidates": ["After the review, would you like to join me for coffee?"],
+    })
+    rejected = raw["candidates"][0]
+    assert rejected["editor_checks"]["intent_preserved"]
+    assert not rejected["eligible"] and raw["selection"]["source_stays"]
+    assert rejected["validators"]["retained_details"] == {
+        "passed": False, "reason": "dropped_detail", "details": ["Fenvor Relay"],
+    }
+
+
 def test_rewrite_preserves_full_editor_issue(client, monkeypatch):
     issue = "The draft needs a more direct opener. " * 6 + "The offer and next step are clear."
     original = llm_layer._jev_refinement_reviews

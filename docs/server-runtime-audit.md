@@ -451,6 +451,27 @@ Etki: yeniden açılıştan sonra bizim servis kendiliğinden ayağa kalktı ve 
 
 Önlem (yalnız bizim serviste, 18.06): kabul edilen en uzun mesaj 30.000 karakterden **3.500 karaktere** indirildi (`PITCHCHECK_MAX_MESSAGE_CHARS`, `audit-maxchars-3500-*`). Bu, iki aydır defalarca sorunsuz çalışmış aralıktır (yaklaşık 450 kelime; metin başına en çok 12–15 saniye GPU). Neden anlaşılmadan sınır kaldırılmaz ve 621 kelimenin üstü yeniden denenmez.
 
+### Tek geçişli metin çıkarımı
+
+**Neden.** Kelime olayları `AddContextToWords(sentence_only=False, max_context_len=1024)` ile kurulur; her kelimenin bağlamı metnin o kelimeye kadarki bölümüdür. Çıkarıcı her kelime için bu bağlamın tamamını modele yeniden veriyordu: *n* kelimelik metin *n* bağlam demektir ve süre kelime sayısının karesine yakın büyür. exca ayrıca önbellekte olmayan öğeleri rastgele sıralar; partilerin bileşimi her koşuda değişir.
+
+**Değişiklik (`feat/single-pass-text`, `b2b9f3f`).** Metin modeli tek yönlüdür; en uzun bağlamın tek geçişi, kelime başına ayrı geçişlerin ürettiği ara durumları verir. Çıkarıcı olayları önek zincirlerine ayırır ve zincir başına dolgusuz tek geçiş yapar; belirteç seçimi ile belirteç ve katman birleştirmesi aynıdır. Önek belirteçleri zincirle örtüşmeyen kelime, 4.096 belirteci aşan zincir ve bağlamsız çıkarım eski yola düşer. exca'nın karıştırdığı sıra bu çıkarıcı için geri kurulur. Anahtar: `TRIBE_TEXT_SINGLE_PASS` (varsayılan açık, `0` eski yol).
+
+**Ölçüm (10 Aralık, 21.25–21.34).** Aday imaj (`agent-singlepass-e27f1b2`) canlı servisten ayrı, tek seferlik bir konteynerde ve canlıyla aynı sınırlarla çalıştırıldı (`scripts/measure-text-single-pass.py`). Her koşu boş özellik önbelleğiyle başladı, koşular arasında 15 saniye beklendi, eski yol 450 kelimenin üstünde çalıştırılmadı.
+
+| Metin | Kelime / belirteç | Eski yol: süre, geçiş, tepe rezerve | Tek geçiş: süre, geçiş, tepe rezerve | Tahmin farkı: bağıl L2 / korelasyon |
+|---|---|---|---|---|
+| En kısa on bir metin | 9–48 / 23–62 | 0,26–0,54 sn, 3–12, 6,71–6,75 GiB | 0,17–0,26 sn, 1 (bir metinde 2), 6,71 GiB | 0,0028–0,0076 / en az 0,99998 |
+| `calib-126` | 126 / 138 | 1,77 sn, 32, 6,80 GiB | 0,47 sn, 1, 6,71 GiB | 0,0080 / 0,99997 |
+| `en-b2b-offer` | 250 / 287 | 5,42 sn, 63, 6,92 GiB | 0,89 sn, 1, 6,72 GiB | 0,0087 / 0,99996 |
+| `calib-378` | 378 / 416 | 10,19 sn, 95, 7,04 GiB | 1,24 sn, 1, 6,76 GiB | 0,0149 / 0,99987 |
+| `tr-long-personal` | 425 / 822 | 21,81 sn, 107, 7,41 GiB | 1,61 sn, 1, 6,84 GiB | 0,0105 / 0,99994 |
+| `calib-621` | 621 / 688 | çalıştırılmadı (kalibrasyonda 28 sn) | 2,28 sn, 1, 6,82 GiB | ölçülmedi |
+
+Koşu boyunca GPU gücü en çok 267 W, yük altındaki ortalaması 233 W, sıcaklık en çok 68 °C oldu; kullanımın %50'yi aştığı süre toplam 40 saniyedir.
+
+**Okuma.** Süre, geçiş sayısı ve bellek tepesi düştü. Fark için önceden konan eşik, aynı metnin eski yolla iki ölçümü arasındaki bağıl L2 farkıydı (0,001–0,005). On beş metnin sekizinde aşıldı (en çok 0,0149) ve fark uzunlukla büyüyor; bu yüzden değişiklik paylaşımlı sunucuda canlıya alınmadı. Farkın BF16 yuvarlamasından mı, bir eşdeğerlik hatasından mı geldiği FP32 karşılaştırmasıyla ayrılacak (tek yönlü modelde beklenen fark yuvarlama düzeyidir). Puan düzeyindeki etki ölçülmedi.
+
 ### Kalite kanıtı ve yazım modeli kararı
 
 Eşikler sonuç görülmeden kondu (plan belgesi, TBD-8). Son yapılandırmada on iki vakanın tamamında: istekler başarılı, seçilen metinde eklenen ya da düşen olgu yok, üç aday birbirinden farklı, üç tekrarlı vakalarda rapor puanı farkı 0–1, süreler sınırın altında, bütün adımlar `anthropic/` modellerinde. On iki vakanın dokuzunda yeniden yazım seçildi, üçünde kaynak korundu.

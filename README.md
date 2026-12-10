@@ -153,6 +153,22 @@ docker compose up -d --build
 
 App runs on `http://localhost:3000`.
 
+### Deploy on Modal
+
+From the repository root, use an authenticated Modal CLI with `python-dotenv` installed in its Python environment. Keep your private dotenv file and existing auth JSON outside the checkout. Use the same Modal environment for all commands.
+
+```bash
+modal secret create pitchserver-runtime --from-dotenv '<path-to-private-env-file>'
+modal volume create pitchserver-auth --version 2
+modal run deploy/modal_app.py::fetch_models
+modal volume put pitchserver-auth '<path-to-existing-auth-json>' /pitchserver_auth.json
+modal deploy --strategy recreate deploy/modal_app.py
+```
+
+Run `fetch_models` once to populate the persistent model cache for offline serving. Modal prints the HTTPS URL for `web` after deployment. Use `--strategy recreate` on updates to keep a single writer for the auth Volume.
+
+Set `PITCHSERVER_MODAL_GPU` (default `L4`, requires bfloat16 support) and `PITCHSERVER_MODAL_SCALEDOWN` (default `300` seconds) in your shell before deploying to override the defaults. The first request after scale-to-zero waits for the container to start. The first scoring request also waits for the cached weights to load onto the GPU. Modal bills for startup and the idle window. Login sessions and MCP jobs live in memory and reset when the container stops.
+
 ### Mobile App (Expo, iOS-first, TestFlight-ready)
 
 PitchCheck includes a production-oriented Expo mobile client in `mobile/` with the same dark design language as desktop and native runtime controls:

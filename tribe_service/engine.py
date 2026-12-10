@@ -24,6 +24,7 @@ import pandas as pd
 
 from tribe_service import native_core
 from tribe_service.evaluation import regional_evidence
+from tribe_service.gpu_arbiter import GpuOutOfMemoryError
 
 
 def _env_int(name: str, default: int, minimum: int) -> int:
@@ -64,7 +65,7 @@ TRIBE_CUDA_MEMORY_LIMIT_GB = _env_float("TRIBE_CUDA_MEMORY_LIMIT_GB", 0.0, 0.0)
 TRIBE_PREDICTION_CACHE_SIZE = _env_int("TRIBE_PREDICTION_CACHE_SIZE", 8, 0)
 TRIBE_PREDICTION_CACHE_MAX_BYTES = _env_int(
     "TRIBE_PREDICTION_CACHE_MAX_BYTES",
-    512 * 1024 * 1024,
+    64 * 1024 * 1024,
     0,
 )
 TRIBE_ACCELERATE_MAX_GPU_MEMORY_GB = os.getenv("TRIBE_ACCELERATE_MAX_GPU_MEMORY_GB", "auto").strip().lower()
@@ -170,6 +171,15 @@ def _cuda_memory_info_gb() -> tuple[float, float] | None:
         return free_bytes / gib, total_bytes / gib
     except Exception:
         return None
+
+
+def cuda_reserved_gb() -> float:
+    try:
+        import torch
+
+        return torch.cuda.memory_reserved() / 1024**3
+    except Exception:
+        return 0.0
 
 
 def _accelerate_available() -> bool:
@@ -715,6 +725,10 @@ def _prediction_cache_key(message: str) -> str:
             "text_model": TRIBE_TEXT_MODEL,
             "text_input_mode": TRIBE_TEXT_INPUT_MODE,
             "direct_text_language": TRIBE_DIRECT_TEXT_LANGUAGE,
+            "mock": TRIBE_ALLOW_MOCK,
+            "device": TRIBE_DEVICE,
+            "text_device": _runtime_text_device_override or TRIBE_TEXT_DEVICE,
+            "text_batch_size": str(_runtime_text_batch_size_override or TRIBE_TEXT_BATCH_SIZE),
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -857,7 +871,7 @@ def _load_model() -> Any:
             LOGGER.info("TRIBE model loaded successfully")
             return _model
         except Exception as exc:
-            LOGGER.error("Failed to load TRIBE model: %s", exc)
+            LOGGER.error("%s %s", _error_code_for_exception(exc), type(exc).__name__)
             raise
 
 
@@ -880,9 +894,17 @@ def is_text_model_loaded() -> bool:
 
 def load_runtime_models() -> None:
     """Warm the same cached encoder used by scoring, without scoring a dummy pitch."""
-    model = get_model()
-    if not TRIBE_ALLOW_MOCK:
-        model.data.text_feature.model
+    try:
+        if TRIBE_ALLOW_MOCK:
+            get_model()
+        else:
+            get_model().data.text_feature.model
+    except Exception as exc:
+        if not _is_cuda_oom(exc):
+            raise
+        _clear_oom_frames(exc)
+        unload_model()
+        raise GpuOutOfMemoryError from None
 
 
 def _text_feature_metadata() -> dict[str, Any]:
@@ -922,7 +944,6 @@ def unload_model(*, text_device: str | None = None, text_batch_size: int | None 
         _runtime_text_device_override = text_device
         _runtime_text_batch_size_override = text_batch_size
         _loaded_runtime_config = {}
-        _clear_prediction_cache()
     del old_model
     _release_cuda_cache()
 
@@ -953,6 +974,16 @@ def _is_cuda_oom(exc: BaseException) -> bool:
     return False
 
 
+def _clear_oom_frames(exc: BaseException) -> None:
+    # Ended inference frames retain model/tensors until the exception is released.
+    cause: BaseException | None = exc
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        traceback.clear_frames(cause.__traceback__)
+        cause = cause.__cause__ or cause.__context__
+
+
 # ── Text scoring ──
 
 
@@ -965,6 +996,10 @@ def write_text_asset(text: str) -> Path:
 
 
 _WORD_RE = re.compile(r"\b[\w'-]+\b", flags=re.UNICODE)
+
+
+def count_words(text: str) -> int:
+    return len(_WORD_RE.findall(text))
 
 
 def build_direct_text_events(text: str) -> pd.DataFrame:
@@ -1091,7 +1126,7 @@ def _score_text_once(message: str, *, retry_index: int) -> tuple[np.ndarray, dic
                 pass
     events_seconds = time.perf_counter() - events_start
     event_count = int(len(events))
-    word_count = int((events["type"] == "Word").sum()) if "type" in events else len(_WORD_RE.findall(message))
+    word_count = int((events["type"] == "Word").sum()) if "type" in events else count_words(message)
     timing_metadata = _timing_metadata_for_input_mode(TRIBE_TEXT_INPUT_MODE)
     if isinstance(events, pd.DataFrame):
         timing_metadata.update(
@@ -1166,7 +1201,7 @@ def score_text(message: str) -> np.ndarray:
             "cache_hit": True,
             "fallback_used": False,
             "input_chars": len(message),
-            "word_count": len(_WORD_RE.findall(message)),
+            "word_count": count_words(message),
             "segments": int(cached.shape[0]) if cached.ndim >= 1 else 0,
             "voxel_count": int(cached.shape[1]) if cached.ndim >= 2 else 1,
             **_timing_metadata_for_input_mode(TRIBE_TEXT_INPUT_MODE),
@@ -1175,7 +1210,7 @@ def score_text(message: str) -> np.ndarray:
             "predict_seconds": 0.0,
             "total_seconds": 0.0,
             "runtime": dict(_loaded_runtime_config),
-            "cuda_memory_gb": _cuda_memory_metrics_gb(),
+            "cuda_memory_gb": None,
             "failed_attempts": [],
         }
         _set_last_score_metrics(metrics)
@@ -1216,13 +1251,7 @@ def score_text(message: str) -> np.ndarray:
             loaded_text_device = _loaded_runtime_config.get("text_device")
             loaded_text_batch_size = _loaded_runtime_config.get("text_batch_size", 0)
             if cuda_oom:
-                # Ended inference frames retain model/tensors until the exception is released.
-                cause: BaseException | None = exc
-                seen: set[int] = set()
-                while cause is not None and id(cause) not in seen:
-                    seen.add(id(cause))
-                    traceback.clear_frames(cause.__traceback__)
-                    cause = cause.__cause__ or cause.__context__
+                _clear_oom_frames(exc)
                 if loaded_text_device == "cuda" and loaded_text_batch_size > 1 and not cuda_batch_retried:
                     next_device, next_batch_size = "cuda", 1
                     cuda_batch_retried = True
@@ -1239,20 +1268,19 @@ def score_text(message: str) -> np.ndarray:
                         "ok": False,
                         "scored_at": _now_iso(),
                         "input_chars": len(message),
-                        "word_count": len(_WORD_RE.findall(message)),
+                        "word_count": count_words(message),
                         "failed_attempts": failed_attempts,
                     }
                 )
                 if cuda_oom:
                     unload_model(text_device=loaded_text_device, text_batch_size=loaded_text_batch_size or None)
+                    raise GpuOutOfMemoryError from None
                 raise
 
             retry_index += 1
             LOGGER.warning(
-                "CUDA OOM while scoring; unloading TRIBE and retrying with text features on %s batch_size=%s",
-                next_device,
-                next_batch_size,
-                exc_info=True,
+                "gpu_oom %s",
+                type(exc).__name__,
             )
             unload_model(
                 text_device=next_device,

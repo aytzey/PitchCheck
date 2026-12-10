@@ -1,5 +1,6 @@
 import os
 import asyncio
+import json
 import threading
 import time
 os.environ["TRIBE_ALLOW_MOCK"] = "1"
@@ -9,11 +10,33 @@ import pytest
 from fastapi.testclient import TestClient
 import tribe_service.app as service_app
 from tribe_service.app import app
+from tribe_service.gpu_arbiter import GpuArbiter, GpuOutOfMemoryError, GpuReading
 
 client = TestClient(app)
 
 
+@pytest.fixture
+def gpu(monkeypatch):
+    def install(reader=lambda: None):
+        arbiter = GpuArbiter(
+            reader=reader, is_loaded=lambda: service_app.is_model_loaded(),
+            reserved_gb=lambda: 0, unload_model=lambda: service_app.unload_model(),
+        )
+        monkeypatch.setattr(service_app, "gpu_arbiter", arbiter)
+        return arbiter
+    return install
+
+
 class TestHealth:
+    def test_has_gpu_status_when_reader_is_unavailable(self):
+        gpu = client.get("/health").json()["gpu"]
+        assert gpu["state"] == "unknown"
+        assert gpu["free_gb"] is gpu["total_gb"] is gpu["foreign_used_gb"] is gpu["utilization"] is None
+        assert gpu["queue"] == {"interactive": 0, "background": 0}
+        assert gpu["availability"]["timezone"] == "Europe/Istanbul"
+        assert gpu["availability"]["window_days"] == 7
+        assert set(gpu["availability"]["hours"]) == {f"{hour:02d}" for hour in range(24)}
+
     def test_returns_200(self):
         res = client.get("/health")
         assert res.status_code == 200
@@ -125,6 +148,7 @@ class TestScore:
         assert signal_keys == expected
 
     def test_runtime_unload_releases_loaded_pipeline(self):
+        client.post("/runtime/load")
         res = client.post("/score", json={
             "message": "Our platform reduces deployment time by 80% for enterprise teams",
             "persona": "CTO at startup, technical",
@@ -149,49 +173,65 @@ class TestScore:
         assert client.post("/runtime/unload").json()["ok"] is True
         assert client.get("/health").json()["pipeline"]["text_model_loaded"] is False
 
-    def test_cancelled_unload_keeps_pipeline_locked_until_worker_finishes(self, monkeypatch):
+    def test_cancelled_unload_keeps_pipeline_locked_until_worker_finishes(self, monkeypatch, gpu):
         started = threading.Event()
         allow_finish = threading.Event()
+        loaded = True
 
         def slow_unload():
+            nonlocal loaded
             started.set()
-            allow_finish.wait(2)
+            assert allow_finish.wait(2)
+            loaded = False
 
         async def run_case():
-            monkeypatch.setattr(service_app, "_pipeline_lock", asyncio.Lock())
-            monkeypatch.setattr(service_app, "_active_scores", 0)
-            monkeypatch.setattr(service_app, "is_model_loaded", lambda: True)
+            arbiter = gpu(lambda: GpuReading(4, 12, 16, 0))
+            monkeypatch.setattr(service_app, "is_model_loaded", lambda: loaded)
             monkeypatch.setattr(service_app, "unload_model", slow_unload)
-            task = asyncio.create_task(service_app._unload_pipeline("test"))
+            await arbiter.run(lambda: None, priority="interactive", words=0)
+            task = asyncio.create_task(arbiter.unload("test"))
+            second = None
             try:
                 assert await asyncio.to_thread(started.wait, 1)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
-                assert service_app._pipeline_lock.locked()
+                assert arbiter.status()["state"] == "yielding"
+                second = asyncio.create_task(arbiter.unload("second request"))
+                await asyncio.sleep(0)
+                assert not second.done()
             finally:
                 allow_finish.set()
-                if service_app._worker_tasks:
-                    await asyncio.gather(*tuple(service_app._worker_tasks), return_exceptions=True)
-            assert not service_app._pipeline_lock.locked()
+                await arbiter.drain()
+            result = await second
+            assert result["ok"] and not result["unloaded"] and not result["model_loaded"]
 
         asyncio.run(run_case())
 
-    def test_queue_timeout_is_reported_separately(self, monkeypatch):
+    def test_queue_timeout_is_reported_separately(self, monkeypatch, gpu):
+        started, finish = threading.Event(), threading.Event()
+
+        def blocked_score():
+            started.set()
+            assert finish.wait(2)
+
         async def run_case():
-            score_lock = asyncio.Semaphore(1)
-            await score_lock.acquire()
-            monkeypatch.setattr(service_app, "_score_lock", score_lock)
+            arbiter = gpu()
             monkeypatch.setattr(service_app, "TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS", 0.01)
-
-            with pytest.raises(service_app.ScoreQueueTimeoutError):
-                await service_app._score_text_with_backpressure("valid pitch message")
-
-            score_lock.release()
+            task = asyncio.create_task(arbiter.run(blocked_score, priority="background", words=1))
+            try:
+                assert await asyncio.to_thread(started.wait, 1)
+                response = await service_app.load_runtime(_="test")
+                assert response.status_code == 429
+                assert response.headers["Retry-After"] == "5"
+                assert json.loads(response.body)["reason"] == "queue_timeout"
+            finally:
+                finish.set()
+                await task
 
         asyncio.run(run_case())
 
-    def test_run_timeout_keeps_pipeline_active_until_worker_finishes(self, monkeypatch):
+    def test_run_timeout_keeps_pipeline_active_until_worker_finishes(self, monkeypatch, gpu):
         finished = threading.Event()
 
         def slow_score_text(_: str):
@@ -199,28 +239,25 @@ class TestScore:
             finished.set()
             return [[1.0]]
 
-        monkeypatch.setattr(service_app, "_active_scores", 0)
         monkeypatch.setattr(service_app, "score_text", slow_score_text)
         monkeypatch.setattr(service_app, "TRIBE_SCORE_TIMEOUT_SECONDS", 0.01)
         monkeypatch.setattr(service_app, "TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS", 0.05)
 
         async def run_case():
-            monkeypatch.setattr(service_app, "_score_lock", asyncio.Semaphore(1))
+            arbiter = gpu()
+            request = service_app.PitchScoreRequest(message="A valid pitch", persona="A friend")
+            response = await service_app.score_pitch(request, _="test")
+            assert response.status_code == 504
+            assert json.loads(response.body)["reason"] == "timeout"
 
-            with pytest.raises(service_app.ScoreRunTimeoutError):
-                await service_app._score_text_with_backpressure("valid pitch message")
-
-            assert (await service_app._pipeline_status())["active_scores"] == 1
-            assert finished.wait(1.0)
-            for _ in range(20):
-                if (await service_app._pipeline_status())["active_scores"] == 0:
-                    break
-                await asyncio.sleep(0.01)
-            assert (await service_app._pipeline_status())["active_scores"] == 0
+            assert service_app._pipeline_status()["active_scores"] == 1
+            await arbiter.drain()
+            assert finished.is_set()
+            assert service_app._pipeline_status()["active_scores"] == 0
 
         asyncio.run(run_case())
 
-    def test_cancelled_request_keeps_gpu_busy_until_worker_finishes(self, monkeypatch):
+    def test_cancelled_request_keeps_gpu_busy_until_worker_finishes(self, monkeypatch, gpu):
         started, finish = threading.Event(), threading.Event()
 
         def blocked_score(_):
@@ -229,9 +266,7 @@ class TestScore:
             return [[1.0]]
 
         async def run_case():
-            monkeypatch.setattr(service_app, "_score_lock", asyncio.Semaphore(1))
-            monkeypatch.setattr(service_app, "_pipeline_lock", asyncio.Lock())
-            monkeypatch.setattr(service_app, "_active_scores", 0)
+            arbiter = gpu()
             monkeypatch.setattr(service_app, "score_text", blocked_score)
             task = asyncio.create_task(service_app._score_text_with_backpressure("valid pitch"))
             try:
@@ -239,21 +274,16 @@ class TestScore:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
-                assert (await service_app._pipeline_status())["active_scores"] == 1
-                assert service_app._score_lock.locked()
-                assert (await service_app._unload_pipeline("test"))["reason"] == "score_in_progress"
+                assert service_app._pipeline_status()["active_scores"] == 1
+                assert (await arbiter.unload("test"))["reason"] == "score_in_progress"
             finally:
                 finish.set()
-                for _ in range(100):
-                    if not service_app._score_lock.locked():
-                        break
-                    await asyncio.sleep(0.01)
-            assert not service_app._score_lock.locked()
-            assert service_app._active_scores == 0
+                await arbiter.drain()
+            assert arbiter.active_scores == 0
 
         asyncio.run(run_case())
 
-    def test_cancelled_refine_holds_gpu_slot_for_the_entire_candidate_batch(self, monkeypatch):
+    def test_cancelled_refine_holds_gpu_slot_for_the_entire_candidate_batch(self, monkeypatch, gpu):
         started, finish = threading.Event(), threading.Event()
         selected = []
 
@@ -263,10 +293,8 @@ class TestScore:
             return []
 
         async def run_case():
-            monkeypatch.setattr(service_app, "_score_lock", asyncio.Semaphore(1))
+            arbiter = gpu()
             monkeypatch.setattr(service_app, "_llm_lock", asyncio.Semaphore(2))
-            monkeypatch.setattr(service_app, "_pipeline_lock", asyncio.Lock())
-            monkeypatch.setattr(service_app, "_active_scores", 0)
             monkeypatch.setattr(service_app, "refine_pitch_message", lambda **kwargs: {"candidates": ["First draft", "Second draft", "Third draft"]})
             monkeypatch.setattr(service_app, "_measure_refine_candidates", blocked_batch)
             monkeypatch.setattr(service_app, "select_tribe_refinement", lambda *args: selected.append(True))
@@ -277,18 +305,13 @@ class TestScore:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
-                assert service_app._score_lock.locked()
-                assert (await service_app._pipeline_status())["active_scores"] == 1
-                assert (await service_app._unload_pipeline("test"))["reason"] == "score_in_progress"
+                assert service_app._pipeline_status()["active_scores"] == 1
+                assert (await arbiter.unload("test"))["reason"] == "score_in_progress"
                 assert not selected
             finally:
                 finish.set()
-                for _ in range(100):
-                    if not service_app._score_lock.locked():
-                        break
-                    await asyncio.sleep(0.01)
-            assert not service_app._score_lock.locked()
-            assert service_app._active_scores == 0
+                await arbiter.drain()
+            assert arbiter.active_scores == 0
 
         asyncio.run(run_case())
 
@@ -337,8 +360,60 @@ class TestScore:
             "message": "A valid pitch for the engineering team", "persona": "Engineering manager",
         })
         assert response.status_code == 500
-        assert "Scoring failed (ValueError)" in caplog.text
+        assert response.json()["reason"] == "internal_error"
+        assert "internal_error ValueError" in caplog.text
         assert "confidential customer copy" not in caplog.text
+
+    @pytest.mark.parametrize("route", ["/score", "/refine", "/runtime/load"])
+    def test_gpu_memory_gate_returns_retryable_503(self, route, monkeypatch, gpu):
+        free = 9 if route == "/refine" else 0.023
+        gpu(lambda: GpuReading(16 - free, free, 16, 0))
+        monkeypatch.setattr(service_app, "TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS", 0.03)
+        monkeypatch.setattr(service_app, "refine_pitch_message", lambda **_: {"candidates": ["word " * 401]})
+        for function in ("score_text", "_measure_refine_candidates", "load_runtime_models"):
+            monkeypatch.setattr(service_app, function, lambda *_: pytest.fail("GPU work started with the gate closed"))
+
+        response = client.post(route, json={"message": "A valid pitch", "persona": "A friend"})
+
+        assert response.status_code == 503
+        assert response.headers["Retry-After"]
+        assert isinstance(response.json()["detail"], str)
+        assert response.json()["reason"] == "gpu_busy"
+        last_reason = client.get("/health").json()["gpu"]["last_reason"]
+        assert last_reason["reason"] == "gpu_busy"
+        assert last_reason["at"]
+
+    def test_cuda_oom_returns_retryable_503(self, monkeypatch, gpu, caplog):
+        gpu()
+
+        def fail_load():
+            raise GpuOutOfMemoryError("confidential customer copy")
+
+        monkeypatch.setattr(service_app, "load_runtime_models", fail_load)
+        response = client.post("/runtime/load")
+        assert response.status_code == 503
+        assert response.headers["Retry-After"]
+        assert response.json() == {"detail": "The GPU ran out of memory. Try again shortly.", "reason": "gpu_oom"}
+        assert "gpu_oom GpuOutOfMemoryError" in caplog.text
+        assert "confidential" not in caplog.text
+
+    @pytest.mark.parametrize("reason", ["llm_unavailable", "llm_refused", "llm_invalid_output"])
+    def test_llm_reason_is_read_from_exception(self, reason, monkeypatch, caplog):
+        class ProviderError(RuntimeError):
+            pass
+
+        def fail_refine(**_):
+            error = ProviderError("confidential customer copy")
+            error.reason = reason
+            raise error
+
+        monkeypatch.setattr(service_app, "refine_pitch_message", fail_refine)
+        response = client.post("/refine", json={"message": "A valid pitch", "persona": "A friend"})
+        assert response.status_code == 502
+        assert isinstance(response.json()["detail"], str)
+        assert response.json()["reason"] == reason
+        assert f"{reason} ProviderError" in caplog.text
+        assert "confidential" not in caplog.text
 
     def test_refine_selects_a_measured_candidate_and_rejects_invented_proof(self, monkeypatch):
         from tribe_service import llm_layer
@@ -492,6 +567,7 @@ class TestScore:
 
         assert res.status_code == 503
         assert "OpenRouter API key is missing" in res.json()["detail"]
+        assert res.json()["reason"] == "llm_unavailable"
 
 
 class TestPitchServerAuth:

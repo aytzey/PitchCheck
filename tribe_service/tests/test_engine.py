@@ -2,6 +2,7 @@ import gc
 import os
 import sys
 import weakref
+from collections import OrderedDict
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -26,6 +27,7 @@ from tribe_service.engine import (
     PERSUASION_SIGNAL_KEYS,
     _patch_exca_no_value_alias,
 )
+from tribe_service.gpu_arbiter import GpuOutOfMemoryError
 
 
 @pytest.fixture
@@ -245,8 +247,9 @@ class TestScoreText:
         cuda_scoring_runtime.batch_size = initial_batch
         cuda_scoring_runtime.fail_batch_one = True
         monkeypatch.setattr(engine, "TRIBE_OOM_FALLBACK_TEXT_DEVICE", "none")
-        with pytest.raises(RuntimeError, match="Model loading went wrong"):
+        with pytest.raises(GpuOutOfMemoryError) as caught:
             engine.score_text("word " * 621)
+        assert caught.value.reason == "gpu_oom"
         expected = [("cuda", initial_batch)] + ([("cuda", 1)] if initial_batch > 1 else [])
         assert cuda_scoring_runtime.attempts == expected
         assert engine._model is None
@@ -265,6 +268,56 @@ class TestScoreText:
         result = engine.score_text("Wrapped OOM recovery regression check")
         assert result.shape == (2, 3)
         assert cuda_scoring_runtime.attempts == [("cuda", 4), ("cuda", 1), ("cpu", 1)]
+
+    def test_runtime_warmup_oom_releases_model(self, monkeypatch):
+        from tribe_service import engine
+
+        class TextFeature:
+            @property
+            def model(self):
+                raise RuntimeError("CUDA out of memory")
+
+        model = SimpleNamespace(data=SimpleNamespace(text_feature=TextFeature()))
+        monkeypatch.setattr(engine, "_model", model)
+        monkeypatch.setattr(engine, "TRIBE_ALLOW_MOCK", False)
+        monkeypatch.setattr(engine, "get_model", lambda: engine._model)
+        cleaned = []
+        monkeypatch.setattr(engine, "_release_cuda_cache", lambda: cleaned.append(True))
+        with pytest.raises(GpuOutOfMemoryError):
+            engine.load_runtime_models()
+        assert not engine.is_model_loaded()
+        assert cleaned == [True]
+
+    def test_prediction_cache_survives_unload_and_reload(self, monkeypatch):
+        from tribe_service import engine
+
+        monkeypatch.setattr(engine, "_prediction_cache", OrderedDict())
+        monkeypatch.setattr(engine, "_prediction_cache_bytes", 0)
+        monkeypatch.setattr(engine, "_model", None)
+        monkeypatch.setattr(engine, "TRIBE_ALLOW_MOCK", True)
+        monkeypatch.setattr(engine, "_runtime_text_device_override", None)
+        monkeypatch.setattr(engine, "_runtime_text_batch_size_override", None)
+        monkeypatch.setattr(engine, "_release_cuda_cache", lambda: None)
+        monkeypatch.setattr(engine, "_reset_cuda_peak_memory", lambda: None)
+        monkeypatch.setattr(engine, "_cuda_memory_metrics_gb", lambda: None)
+        message = "A cached prediction persists across model reloads"
+        first = engine.score_text(message)
+        engine.unload_model()
+        assert not engine.is_model_loaded()
+
+        def unexpected_gpu_call(*args, **kwargs):
+            pytest.fail("A cached prediction accessed the GPU")
+
+        with monkeypatch.context() as cached:
+            cached.setattr(engine, "_score_text_once", unexpected_gpu_call)
+            cached.setattr(engine, "_cuda_memory_metrics_gb", unexpected_gpu_call)
+            np.testing.assert_array_equal(engine.score_text(message), first)
+            assert not engine.is_model_loaded()
+            engine.load_runtime_models()
+            np.testing.assert_array_equal(engine.score_text(message), first)
+        assert engine.last_score_metrics()["cache_hit"] is True
+        monkeypatch.setattr(engine, "TRIBE_TEXT_MODEL", "a-different-text-model")
+        assert engine._cached_prediction(message) is None
 
     def test_text_model_survives_between_pitches_but_unload_option_is_respected(self, monkeypatch):
         from tribe_service import engine

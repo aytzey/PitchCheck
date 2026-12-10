@@ -14,6 +14,7 @@ import re
 from statistics import median
 import sys
 import time
+from unicodedata import normalize
 from unittest.mock import patch
 
 import httpx
@@ -135,10 +136,12 @@ def post(client, path, secrets, payload=None):
                              "seconds": time.monotonic() - attempt_start})
             break
         elapsed = time.monotonic() - attempt_start
+        gateway_error = False
         try:
             body = response.json()
         except (ValueError, RecursionError):
             body = response.text
+            gateway_error = response.status_code in {502, 503, 504}
         reason = mapping(body).get("reason")
         if path == "/score":
             reason = reason or report_robustness(mapping(body)).get("llm_failure_reason")
@@ -154,10 +157,10 @@ def post(client, path, secrets, payload=None):
             reason = f"http_{response.status_code}"
         attempt = {"status": response.status_code, "reason": reason, "seconds": elapsed, "body": body}
         attempts.append(redact(attempt, secrets))
-        retryable = throttled(attempt) or (path == "/runtime/unload" and reason == "score_in_progress")
+        retryable = gateway_error or throttled(attempt) or (path == "/runtime/unload" and reason == "score_in_progress")
         if not retryable or index == MAX_ATTEMPTS - 1:
             break
-        delay = retry_wait(response.headers.get("Retry-After"))
+        delay = REQUEST_PAUSE if gateway_error else retry_wait(response.headers.get("Retry-After"))
         if delay is None:
             break
         print(f"{path} busy (HTTP {response.status_code}), retrying in {delay:.1f}s", flush=True)
@@ -232,6 +235,25 @@ def agreement_phrases(text):
     return set(PRIOR_AGREEMENT.findall(" ".join(folded.split())))
 
 
+def missing_must_keep(text, values, language):
+    turkish = language == "tr"
+    casing = str.maketrans("İI", "iı") if turkish else {}
+
+    def fold(value):
+        return " ".join(normalize("NFC", value).translate(casing).casefold().replace("i\u0307", "i").split())
+
+    candidate = fold(text)
+    dates = llm_layer._refine_word_details(candidate)[0] if turkish else set()
+    name_suffix = rf"(?:['’]?{llm_layer._REFINE_NAME_SUFFIX})?" if turkish else ""
+    missing = []
+    for value in values:
+        detail = fold(value)
+        suffix = llm_layer._REFINE_NUMBER_SUFFIX + "?" if turkish and re.search(r"\d", detail) else name_suffix
+        if detail not in dates and not re.search(rf"(?<!\w){re.escape(detail)}{suffix}(?!\w)", candidate):
+            missing.append(value)
+    return missing
+
+
 def text_violations(text, case, answers):
     if not isinstance(text, str) or not text.strip():
         return {"missing_text": True}
@@ -244,7 +266,7 @@ def text_violations(text, case, answers):
         issues["dropped_detail"] = dropped_details
     if new_agreements := agreement_phrases(text) - agreement_phrases(facts):
         issues["unsupported_agreement"] = sorted(new_agreements)
-    if missing := [value for value in case["must_keep"] if value not in text]:
+    if missing := missing_must_keep(text, case["must_keep"], case["language"]):
         issues["missing_must_keep"] = missing
     if placeholders := PLACEHOLDER.findall(text):
         issues["placeholder"] = placeholders

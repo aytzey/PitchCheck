@@ -341,7 +341,7 @@ for scores up to 250 words and refines up to 450 words.
 | `OPENROUTER_MODEL` | `anthropic/claude-haiku-5.5` | Interprets the neural report |
 | `OPENROUTER_REFINER_MODEL` | `anthropic/claude-haiku-5.5` | Writes the three rewrite drafts |
 | `OPENROUTER_DECISION_MODEL` | `anthropic/claude-haiku-5.5` | Plans refinements and reviews measured candidates |
-| `OPENROUTER_REASONING_EFFORT` | — | Optional override. The writer requests `none` and the editor requests `minimal` at every source length. Other calls use the provider default. |
+| `OPENROUTER_REASONING_EFFORT` | — | Optional override. The writer requests `none` for Haiku and `minimal` for Sonnet. The editor requests `minimal`. Other calls use the provider default. |
 | `OPENROUTER_MAX_RETRIES` | `2` | Retry limit for transient OpenRouter failures. Invalid output gets one retry. |
 | `PITCHCHECK_SEMANTIC_BLEND_WEIGHT` | `0.55` | Base share of the final score carried by the band-clamped context-fit read; grows automatically as TRIBE prediction quality drops (0 = neural-only) |
 | `OPENROUTER_TIMEOUT_SECONDS` | `60` | Timeout per OpenRouter attempt, within a 175-second step budget |
@@ -350,6 +350,8 @@ for scores up to 250 words and refines up to 450 words.
 | `TRIBE_ALLOW_MOCK` | `0` | Deterministic mock for tests |
 | `TRIBE_PREDICTION_CACHE_SIZE` | `8` | In-memory LRU cache for repeated TRIBE text predictions |
 | `TRIBE_SCORE_TIMEOUT_SECONDS` | `900` | Timeout (first run downloads ~8GB of weights) |
+
+Production sets `OPENROUTER_REFINER_MODEL` to `anthropic/claude-sonnet-5.5` for the writer and uses `anthropic/claude-haiku-5.5` for every other step. The code defaults to Haiku for all steps. In blind comparisons on 10 Dec 2026, Sonnet beat Haiku 8–2 on draft sets and 5–2 on final texts. Haiku without thinking often copied the source or exceeded the target length. To switch the writer back, set `OPENROUTER_REFINER_MODEL=anthropic/claude-haiku-5.5`.
 
 All LLM steps use OpenRouter chat completions routed only to Anthropic with strict
 JSON schemas. Configure the Anthropic BYOK integration in OpenRouter to use your

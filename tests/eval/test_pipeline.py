@@ -69,6 +69,33 @@ def test_selected_text_checks_retention_without_a_fixture_hint(run):
     assert pipeline.text_violations(text, case, [])["dropped_detail"] == ["friday"]
 
 
+@pytest.mark.parametrize(("required", "written", "retained"), [
+    ("Cumartesi", "cumartesi", True),
+    ("Işıl İpek", "ışıl ipek’le", True),
+    ("Varel Koyu", "VAREL KOYUNA", True),
+    ("Bu akşam", "bu akşamki", True),
+    ("890 TL", "890 tldir", True),
+    ("Işıl İpek", "işıl ıpek", False),
+    ("Ada", "Adaline", False),
+    ("Cumartesi", "pazar", False),
+])
+def test_turkish_must_keep_matching(required, written, retained):
+    case = {"message": f"Benim için {required} uygun olur mu sence?", "persona": "", "language": "tr",
+            "must_keep": [required]}
+    draft = case["message"].replace(required, written)
+    issues = pipeline.text_violations(draft, case, [])
+    if retained:
+        assert not issues
+    else:
+        assert issues["missing_must_keep"] == [required]
+
+
+def test_english_must_keep_matching():
+    case = {"message": "I can show you Fenvor Relay if you have time.", "persona": "", "language": "en",
+            "must_keep": ["Fenvor Relay"]}
+    assert not pipeline.text_violations(case["message"].upper(), case, [])
+
+
 def test_facts_include_persona_and_answers_but_not_questions(run):
     case = run["cases"][CASE_ID]["input"]
     case["persona"] += " The coordinator is available on Friday."
@@ -341,6 +368,39 @@ def test_invalid_writer_output_does_not_make_a_second_provider_call(monkeypatch)
     assert result["reason"] == "llm_invalid_output"
     assert result["candidates"] == []
     assert sent == ["anthropic/fake"]
+
+
+@pytest.mark.parametrize(("responses", "statuses", "sleeps"), [
+    ([(502, "<html>bad gateway</html>"), (504, "Gateway Timeout"), (200, '{"ok":true}')], [502, 504, 200], [1, 1]),
+    ([(503, "<html>unavailable</html>")] * 3 + [(200, '{"ok":true}')], [503, 503, 503], [1, 1]),
+    ([(502, '"valid JSON string"')], [502], []),
+    ([(504, '{"reason":"llm_timeout"}')], [504], []),
+    ([(503, '{"reason":"llm_unavailable"}')], [503], []),
+])
+def test_gateway_retries_record_each_attempt(monkeypatch, responses, statuses, sleeps):
+    pending = iter(responses)
+    pauses = []
+
+    def respond(request):
+        status, body = next(pending)
+        return httpx.Response(status, text=body)
+
+    monkeypatch.setattr(pipeline.time, "sleep", pauses.append)
+    with httpx.Client(base_url="http://pitchcheck.test", transport=httpx.MockTransport(respond)) as client:
+        record, _ = pipeline.post(client, "/score", set())
+
+    assert pauses == sleeps
+    assert [attempt["status"] for attempt in record["attempts"]] == statuses
+    for attempt, (status, body) in zip(record["attempts"], responses):
+        try:
+            expected_body = json.loads(body)
+        except ValueError:
+            expected_body = body
+        assert attempt["body"] == expected_body
+        assert attempt["seconds"] >= 0
+        if status != 200:
+            expected_reason = expected_body.get("reason") if isinstance(expected_body, dict) else f"http_{status}"
+            assert attempt["reason"] == expected_reason
 
 
 @pytest.mark.parametrize(("header", "expected"), [(None, 5), ("1", 1), ("30", 30), ("31", None),

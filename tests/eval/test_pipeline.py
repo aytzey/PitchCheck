@@ -198,8 +198,17 @@ def test_replay_refine_reuses_source_evidence_for_new_messages(monkeypatch, miss
     assert result["review_call"]["seconds"] == 3
 
 
-def test_cli_end_to_end_with_loopback_server_and_fake_writer(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("custom", [False, True])
+def test_cli_end_to_end_with_loopback_server_and_fake_writer(tmp_path, monkeypatch, capsys, custom):
     cases = pipeline.load_cases()
+    options = []
+    repeats = pipeline.REPEAT_CASES
+    if custom:
+        cases = [{**case, "id": f"custom-{i}"} for i, case in enumerate(cases[:2], 1)]
+        cases_file = tmp_path / "custom-cases.json"
+        pipeline.write_json(cases_file, cases)
+        repeats = {"custom-2"}
+        options = ["--cases", str(cases_file), "--repeat-cases", "custom-2"]
     by_message = {case["message"]: case for case in cases}
     username, password, token, api_key = "test-user-sentinel", "test-pass-sentinel", "test-token-sentinel", "test-key-sentinel"
     calls, sleeps, writes = [], [], []
@@ -262,23 +271,27 @@ def test_cli_end_to_end_with_loopback_server_and_fake_writer(tmp_path, monkeypat
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
-            assert pipeline.main(["run", "--base-url", f"http://127.0.0.1:{server.server_port}", "--out", str(tmp_path)]) == 0
+            assert pipeline.main(["run", "--base-url", f"http://127.0.0.1:{server.server_port}",
+                                  "--out", str(tmp_path), *options]) == 0
         finally:
             server.shutdown()
             worker.join()
 
     paths = [path for path, _, _ in calls]
-    assert paths.count("/score") == 19  # 18 operations and one recorded retry.
-    assert paths.count("/refine") == 12
+    assert paths.count("/score") == len(cases) + 2 * len(repeats) + 1  # Includes one retry.
+    assert paths.count("/refine") == len(cases)
     assert paths[0] == "/auth/login" and paths[-2:] == ["/runtime/unload", "/auth/logout"]
     assert calls[0][1] == {"username": username, "password": password}
     assert all(auth == f"Bearer {token}" for _, _, auth in calls[1:])
     assert all(payload["jevStrategy"] and payload["forceRewrite"] for path, payload, _ in calls if path == "/refine")
     assert 2 in sleeps
-    assert pipeline.main(["check", str(tmp_path)]) == 0
+    assert pipeline.main(["check", str(tmp_path), *options]) == 0
     summary = pipeline.read_json(tmp_path / "summary.json")
     assert summary["retries"][0]["reason"] == "gpu_busy"
-    assert len(summary["score_spreads"]) == 3
+    assert set(summary["score_spreads"]) == repeats
+    if custom:
+        assert set(pipeline.read_json(tmp_path / "run.json")["cases"]) == {case["id"] for case in cases}
+        return
 
     model_a, model_b = "anthropic/fake-haiku", "anthropic/fake-opus"
     assert pipeline.main(["writer-ab", str(tmp_path), "--model-a", model_a, "--model-b", model_b]) == 0

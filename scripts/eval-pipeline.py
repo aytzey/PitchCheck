@@ -63,8 +63,8 @@ def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def load_cases():
-    return read_json(ROOT / "tests/eval/cases.json")
+def load_cases(path=ROOT / "tests/eval/cases.json"):
+    return read_json(path)
 
 
 def redact(data, secrets):
@@ -165,7 +165,9 @@ def post(client, path, secrets, payload=None):
     return {"attempts": attempts, "seconds": time.monotonic() - started}, token
 
 
-def run_pipeline(base_url, out):
+def run_pipeline(base_url, out, *, cases=None, repeat_cases=None):
+    cases = load_cases() if cases is None else cases
+    repeat_cases = REPEAT_CASES if repeat_cases is None else repeat_cases
     username = os.getenv("PITCH_EVAL_USERNAME")
     password = os.getenv("PITCH_EVAL_PASSWORD")
     if not username or not password:
@@ -185,13 +187,13 @@ def run_pipeline(base_url, out):
                     return 1
                 client.headers["Authorization"] = f"Bearer {token}"
                 try:
-                    for case in load_cases():
+                    for case in cases:
                         case_id = case["id"]
                         print(case_id, flush=True)
                         row = {"input": case, "answers": [], "scores": []}
                         run["cases"][case_id] = row
                         payload = {key: case[key] for key in ("message", "persona", "platform")}
-                        paths = ["/score"] * (3 if case_id in REPEAT_CASES else 1) + ["/refine"]
+                        paths = ["/score"] * (3 if case_id in repeat_cases else 1) + ["/refine"]
                         for path in paths:
                             time.sleep(REQUEST_PAUSE)
                             if path == "/score":
@@ -296,8 +298,9 @@ def latency_stats(values):
             "max_seconds": max(values) if values else None}
 
 
-def evaluate(run):
-    cases = load_cases()
+def evaluate(run, *, cases=None, repeat_cases=None):
+    cases = load_cases() if cases is None else cases
+    repeat_cases = REPEAT_CASES if repeat_cases is None else repeat_cases
     failures = {letter: {} for letter in "abcdef"}
     spreads, calls, retries = {}, [], []
     latencies = {"score": [], "refine": []}
@@ -323,7 +326,7 @@ def evaluate(run):
         if row.get("input") != case:
             failures["a"][case_id] = "missing or different case input"
         scores = row.get("scores", [])
-        expected = 3 if case_id in REPEAT_CASES else 1
+        expected = 3 if case_id in repeat_cases else 1
         if len(scores) != expected:
             failures["a"][f"{case_id}/score count"] = f"expected {expected}, got {len(scores)}"
         refine = row.get("refine")
@@ -453,8 +456,8 @@ def summarize(out, summary):
     (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def check(out):
-    summary = evaluate(read_json(out / "run.json"))
+def check(out, *, cases=None, repeat_cases=None):
+    summary = evaluate(read_json(out / "run.json"), cases=cases, repeat_cases=repeat_cases)
     previous = out / "summary.json"
     if previous.exists() and (comparison := read_json(previous).get("writer_ab")):
         summary["writer_ab"] = comparison
@@ -693,7 +696,13 @@ def main(argv=None):
     run_parser = commands.add_parser("run", help="Store responses from the authenticated pipeline")
     run_parser.add_argument("--base-url", required=True)
     run_parser.add_argument("--out", type=Path, default=argparse.SUPPRESS)
-    handlers = {"check": check, "writer-ab": writer_ab, "replay-refine": replay_refine,
+    check_parser = commands.add_parser("check", help="Check a stored run against the case file")
+    check_parser.add_argument("run_dir", type=Path)
+    for command in (run_parser, check_parser):
+        command.add_argument("--cases", type=Path, help="Case JSON file (default: tests/eval/cases.json)")
+        command.add_argument("--repeat-cases", metavar="ID,ID",
+                             help="Comma-separated case IDs to score three times (empty to disable repeats)")
+    handlers = {"writer-ab": writer_ab, "replay-refine": replay_refine,
                 "judge-sheet": judge_sheet, "score-judge": score_judge}
     for name in handlers:
         command = commands.add_parser(name)
@@ -703,10 +712,18 @@ def main(argv=None):
             command.add_argument("--model-b", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == "run":
+        if args.command in {"run", "check"}:
+            cases = load_cases(args.cases) if args.cases is not None else load_cases()
+            repeats = None
+            if args.repeat_cases is not None:
+                repeats = {case_id.strip() for case_id in args.repeat_cases.split(",") if case_id.strip()}
+                if unknown := repeats - {case["id"] for case in cases}:
+                    raise ValueError(f"Unknown repeat case IDs: {', '.join(sorted(unknown))}")
+            if args.command == "check":
+                return check(args.run_dir, cases=cases, repeat_cases=repeats)
             if args.out is None:
                 parser.error("run requires --out")
-            return run_pipeline(args.base_url, args.out)
+            return run_pipeline(args.base_url, args.out, cases=cases, repeat_cases=repeats)
         if args.command == "writer-ab":
             return writer_ab(args.run_dir, args.model_a, args.model_b)
         return handlers[args.command](args.run_dir)

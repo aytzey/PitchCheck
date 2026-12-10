@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import re
 from unittest.mock import patch, MagicMock
 
 import httpx
@@ -1119,7 +1121,14 @@ def test_concrete_time_claim_is_not_authorized_by_a_generic_invitation():
         assert _refine_concrete_details(reference) == {'bu gece'}
 
 
+_RETAINED_DETAIL_REGRESSIONS = [
+    ("It's fixed, and your export will be ready.", "The fix is in and your export will be ready."),
+    ("Deneme bedeli 185.000 TL'dir.", "Deneme bedeli 185.000 TL."),
+]
+
+
 @pytest.mark.parametrize(("source", "draft", "dropped"), [
+    *((source, draft, []) for source, draft in _RETAINED_DETAIL_REGRESSIONS),
     ("The offer is $2,400.50 for 30 days with 12% off.",
      "For 30 days the offer is 2.400,50 USD with a %12 discount.", []),
     ("Buluşma 08.30. Ücret 2.750 TL.", "Saat 8:30, ücret ₺2 750.", []),
@@ -1132,11 +1141,20 @@ def test_concrete_time_claim_is_not_authorized_by_a_generic_invitation():
      "The cost is $125. The briefing starts at 08:03.", ["$1,250", "08.30"]),
     ("We can talk this week, or meet on Friday.", "We can meet this week.", ["friday"]),
     ("Bu akşamki konsere gideriz.", "Bu akşam konsere gideriz.", []),
-    ("Buluşma 18 Mayıs'ta.", "Buluşma 18 Haziran'da.", ["mayıs"]),
+    ("Buluşma 18 Mayıs'ta.", "Buluşma 18 Haziran'da.", ["18 Mayıs'ta", "mayıs"]),
+    ("Buluşma 18 Mayıs'ta. Dönüş 19 Haziran'da.",
+     "Buluşma 18 Haziran'da. Dönüş 19 Mayıs'ta.", ["18 Mayıs'ta", "19 Haziran'da"]),
+    ("Saat 08.30'da 185.000 TL'ye %12'lik indirim uygulanır. Kurulum 18 Mayıs'ta.",
+     "Saat 08:30 itibarıyla 185.000 TL için %12 indirim uygulanır. Kurulum 18 Mayıs.", []),
+    ("185.000 TLdir ve %12lik indirim var. Süre 4 Günde dolar.",
+     "185.000 TL ve %12 indirim var. Süre 4 gün.", []),
+    ("Keep the calibration at 4 kg for 30 days.", "Keep it at 4 g for 30 hours.", ["30 days", "4 kg"]),
+    ("This 30-day pilot costs 185000 TL.", "The pilot runs for 30 days and costs 185.000 TRY.", []),
     ("Varel Koyu'ya uğrayıp Tınıkıranlar'ı dinleyelim.",
      "VAREL KOYUNA gidip tınıkıranları dinleyelim.", []),
     ("Varel Koyu’nda buluşalım.", "Varel Koyu'na gelir misin?", []),
-    ("Tınıkıranlar'ı canlı dinleyelim.", "Beraber konsere gidelim.", ["Tınıkıranlar"]),
+    ("Tınıkıranlar'ı canlı dinleyelim.", "Beraber konsere gidelim.", []),
+    ("Canlı olarak Tınıkıranlar'ı dinleyelim.", "Beraber konsere gidelim.", ["Tınıkıranlar"]),
     ("Kablolarını Kadrom Tel Yuvası ile düzenle.", "Kadrom Tel Yuvası ile kablolarını düzenle.", []),
     ("Hi Veylor Quennix, can we talk?", "Could we talk, Veylor?", []),
     ("Merhaba Ayşe Demir, konuşabilir miyiz?", "Ayşe’ye bir sorum var.", []),
@@ -1147,7 +1165,8 @@ def test_concrete_time_claim_is_not_authorized_by_a_generic_invitation():
      "We can cover 18 queues on Tuesday.", ["Fenvor Relay"]),
     ('PROJECT UPDATE\n\nToday we can talk. I said, "Bring the notes."\n\nPlease call me.',
      "We can talk today. Give me a call and bring the notes.", []),
-    ('Try "Fenvor Relay" for your next pilot.', "Try it for your next pilot.", ["Fenvor Relay"]),
+    ('Try "Fenvor Relay" for your next pilot.', "Try it for your next pilot.", ["Relay"]),
+    ("They told us It'll work if You're there and We're ready.", "They said it should work.", []),
     ("I sent Ada the file.\n\nCan you ask her about it?", "I sent the file. Can you ask about it?", ["Ada"]),
     ("I sent Ada the file.", "I sent it to Adaline.", ["Ada"]),
 ])
@@ -1157,6 +1176,43 @@ def test_refine_retained_details(source, draft, dropped):
     assert _refine_dropped_details(source, draft) == sorted(dropped)
     if not dropped:
         assert not _refine_concrete_details(draft, relative_to=source)
+
+
+@pytest.mark.parametrize("boundary", [". ", "! ", "? ", ": ", "\n", ' "', " ‘", " • ", "\n1) "])
+def test_sentence_start_only_is_not_a_name(boundary):
+    from tribe_service.llm_layer import _refine_names
+
+    assert _refine_names(f"The report is ready{boundary}Update follows.") == set()
+    assert _refine_names(f"The report is ready{boundary}Ada called. I called Ada.") == {"Ada"}
+
+
+_DETAIL_CASE_NAMES = {
+    "en-b2b-offer": {"Fenvor Relay"},
+    "en-linkedin-first-message": {"Veylor"},
+    "en-landing-hero": {"Wovelt Shelf"},
+    "tr-ad-copy": {"Kadrom Tel Yuvası"},
+    "tr-tour-agency": {"Varel Koyu"},
+}
+
+
+@pytest.mark.parametrize(("source", "names"), [
+    pytest.param(case["message"], _DETAIL_CASE_NAMES.get(case["id"], set()), id=case["id"])
+    for case in json.loads((Path(__file__).resolve().parents[2] / "tests/eval/cases.json").read_text(encoding="utf-8"))
+] + [pytest.param(source, set(), id=f"regression-{i}")
+     for i, (source, _) in enumerate(_RETAINED_DETAIL_REGRESSIONS, 1)])
+def test_refine_detail_invariants(source, names):
+    from tribe_service.llm_layer import _refine_dropped_details, _refine_names, _refine_numbers
+
+    assert _refine_names(source) == names
+    assert _refine_dropped_details(source, source) == []
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", source)
+    assert _refine_dropped_details(source, "\n".join(reversed(sentences))) == []
+    for detail in names | _refine_numbers(source).keys():
+        stem = re.split(r"['’]", detail)[0]
+        inflected = detail if stem != detail else f"{detail}'da"
+        assert _refine_dropped_details(source, source.replace(detail, inflected)) == []
+        assert _refine_dropped_details(source.replace(detail, inflected), source.replace(detail, stem)) == []
+        assert detail in _refine_dropped_details(source, source.replace(detail, ""))
 
 
 def test_jev_support_checks_asserted_facts_separately_from_proposals(monkeypatch):
@@ -1401,12 +1457,14 @@ def test_unfilled_field_blocks_source_and_draft_regardless_of_editor_scores(monk
         assert row["validators"]["placeholders"] == {"passed": False, "reason": "unfilled_placeholder"}
 
 
-@pytest.mark.parametrize("configured", [False, True])
-def test_all_steps_use_the_same_openrouter_contract(monkeypatch, configured):
+@pytest.mark.parametrize(("configured", "repeats", "effort_override"), [
+    (False, 1, ""), (True, 30, ""), (False, 61, ""), (True, 1, "high"),
+])
+def test_all_steps_use_the_same_openrouter_contract(monkeypatch, configured, repeats, effort_override):
     from tribe_service import llm_layer
 
     monkeypatch.setattr(llm_layer, "OPENROUTER_API_KEY", "test-key")
-    monkeypatch.setattr(llm_layer, "OPENROUTER_REASONING_EFFORT", "")
+    monkeypatch.setattr(llm_layer, "OPENROUTER_REASONING_EFFORT", effort_override)
     report_model, writer_model, decision_model = ("anthropic/report", "anthropic/writer", "anthropic/decision")
     defaults = ("anthropic/claude-haiku-5.5",) * 3
     if configured:
@@ -1418,7 +1476,7 @@ def test_all_steps_use_the_same_openrouter_contract(monkeypatch, configured):
 
     calls = []
     client_model = "anthropic/expensive-client-model"
-    message = "Would you join me for a walk?"
+    message = " ".join(["Would you join me for a walk?"] * repeats)
     persona = "A friend who enjoys walking"
     candidates = ["How about going for a walk together?", "Let's take a walk together if you feel like it.",
                   "Want to come on a walk with me?"]
@@ -1445,7 +1503,7 @@ def test_all_steps_use_the_same_openrouter_contract(monkeypatch, configured):
         assert payload["provider"] == {"only": ["anthropic"]}
         assert payload["usage"] == {"include": True}
         assert payload["max_tokens"] >= 8192
-        assert not {"temperature", "top_p", "top_k", "reasoning"} & payload.keys()
+        assert not {"temperature", "top_p", "top_k"} & payload.keys()
         assert [msg["role"] for msg in payload["messages"]] == ["system", "user"]
         fmt = payload["response_format"]
         assert fmt["type"] == "json_schema"
@@ -1453,6 +1511,8 @@ def test_all_steps_use_the_same_openrouter_contract(monkeypatch, configured):
         assert spec["strict"] is True
         check_objects(spec["schema"])
         name = spec["name"]
+        effort = effort_override or {"refinement_writer": "none", "refinement_review": "minimal"}.get(name)
+        assert payload.get("reasoning") == ({"effort": effort} if effort else None)
         expected = {"persuasion_report": report_model, "refinement_plan": decision_model,
                     "refinement_writer": writer_model, "refinement_review": decision_model}
         assert payload["model"] == expected[name]

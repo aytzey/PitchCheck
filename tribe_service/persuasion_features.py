@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from typing import Any
+from tribe_service.evaluation import shared_objective, cortical_diagnostic_score
 
 
 NEURO_AXIS_WEIGHTS = {
@@ -156,7 +157,7 @@ NEURO_AXIS_META = {
     },
     "reward_affect": {
         "label": "Reward/affect motivation",
-        "analogue": "Ventral-striatum/OFC/affective valuation analogue",
+        "analogue": "Legacy global response-geometry diagnostic; no subcortical measurement",
         "caveat": "Motivational salience is inferred from TRIBE response geometry.",
         "source_keys": [
             "venkatraman_2015_ad_success",
@@ -363,8 +364,22 @@ def neural_score_from_signals(neural_signals: dict[str, float]) -> float:
 
 
 def neuro_axes_from_analysis(neural_signals: dict[str, float], evidence: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
-    """Build neuro-persuasive axes using TRIBE-derived neural signals only."""
-    del evidence
+    """Keep API axis keys; distinguish actual cortical evidence from legacy proxies."""
+    if isinstance(evidence, dict) and "empirical_evidence" in evidence:
+        empirical = evidence["empirical_evidence"] or {}
+        features = empirical.get("features", {})
+        mappings = {"self_value": ("default_contrast", "Default-network signed contrast"),
+                    "reward_affect": ("limbic_contrast", "Limbic-network signed contrast"),
+                    "social_sharing": ("default_contrast", "Default-network contrast hypothesis"),
+                    "encoding_attention": ("attention_contrast", "Attention-network signed contrast"),
+                    "processing_fluency": ("continuity", "Regional-pattern continuity")}
+        return {key: {"label": label, "score": round(cortical_diagnostic_score(feature, empirical), 1),
+                      "weight": NEURO_AXIS_WEIGHTS[key], "contribution": 0.0,
+                      "analogue": "Atlas-defined cortical network; interpretive hypothesis only",
+                      "evidence": [f"{feature}={features.get(feature, 'unavailable')}"],
+                      "caveat": "No subcortical region, measured reward/mentalizing ROI or recipient outcome is inferred.",
+                      "source_keys": ["scholz_chan_falk_2025_mega_analysis"], "basis": "signed_cortical_patterns_v1"}
+                for key, (feature, label) in mappings.items()}
     ee = _signal(neural_signals, "emotional_engagement")
     pr = _signal(neural_signals, "personal_relevance")
     sp = _signal(neural_signals, "social_proof_potential")
@@ -419,6 +434,7 @@ def neuro_axes_from_analysis(neural_signals: dict[str, float], evidence: dict[st
             "evidence": evidence_lines[key],
             "caveat": NEURO_AXIS_META[key]["caveat"],
             "source_keys": NEURO_AXIS_META[key]["source_keys"],
+            "basis": "legacy_absolute_geometry_diagnostic",
         }
         for key, score in raw_scores.items()
     }
@@ -435,6 +451,8 @@ def neuro_axis_score_from_axes(axes: dict[str, dict[str, Any]]) -> float:
 
 
 def evidence_score_from_analysis(neural_signals: dict[str, float], evidence: dict[str, Any] | None = None) -> float:
+    if isinstance(evidence, dict) and "empirical_evidence" in evidence:
+        return shared_objective(evidence["empirical_evidence"])["neural_score"]
     axis_score = neuro_axis_score_from_axes(neuro_axes_from_analysis(neural_signals, evidence))
     return quality_adjusted_score(axis_score, evidence)
 

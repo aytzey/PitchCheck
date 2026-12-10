@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import copy
 import gc
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +23,8 @@ import numpy as np
 import pandas as pd
 
 from tribe_service import native_core
+from tribe_service.evaluation import regional_evidence
+from tribe_service.gpu_arbiter import GpuOutOfMemoryError
 
 
 def _env_int(name: str, default: int, minimum: int) -> int:
@@ -52,7 +56,7 @@ TRIBE_TEXT_MODEL = os.getenv("TRIBE_TEXT_MODEL", "NousResearch/Hermes-3-Llama-3.
 TRIBE_TEXT_BATCH_SIZE = os.getenv("TRIBE_TEXT_BATCH_SIZE", "auto").strip().lower()
 TRIBE_TEXT_CUDA_MIN_TOTAL_GB = _env_float("TRIBE_TEXT_CUDA_MIN_TOTAL_GB", 7.0, 0.0)
 TRIBE_TEXT_CUDA_MIN_FREE_GB = _env_float("TRIBE_TEXT_CUDA_MIN_FREE_GB", 5.0, 0.0)
-TRIBE_OOM_FALLBACK_TEXT_DEVICE = os.getenv("TRIBE_OOM_FALLBACK_TEXT_DEVICE", "cpu").strip().lower()
+TRIBE_OOM_FALLBACK_TEXT_DEVICE = os.getenv("TRIBE_OOM_FALLBACK_TEXT_DEVICE", "none").strip().lower()
 if TRIBE_OOM_FALLBACK_TEXT_DEVICE in {"0", "false", "none", "off"}:
     TRIBE_OOM_FALLBACK_TEXT_DEVICE = ""
 TRIBE_OOM_FALLBACK_TEXT_BATCH_SIZE = _env_int("TRIBE_OOM_FALLBACK_TEXT_BATCH_SIZE", 1, 1)
@@ -61,7 +65,7 @@ TRIBE_CUDA_MEMORY_LIMIT_GB = _env_float("TRIBE_CUDA_MEMORY_LIMIT_GB", 0.0, 0.0)
 TRIBE_PREDICTION_CACHE_SIZE = _env_int("TRIBE_PREDICTION_CACHE_SIZE", 8, 0)
 TRIBE_PREDICTION_CACHE_MAX_BYTES = _env_int(
     "TRIBE_PREDICTION_CACHE_MAX_BYTES",
-    512 * 1024 * 1024,
+    64 * 1024 * 1024,
     0,
 )
 TRIBE_ACCELERATE_MAX_GPU_MEMORY_GB = os.getenv("TRIBE_ACCELERATE_MAX_GPU_MEMORY_GB", "auto").strip().lower()
@@ -167,6 +171,15 @@ def _cuda_memory_info_gb() -> tuple[float, float] | None:
         return free_bytes / gib, total_bytes / gib
     except Exception:
         return None
+
+
+def cuda_reserved_gb() -> float:
+    try:
+        import torch
+
+        return torch.cuda.memory_reserved() / 1024**3
+    except Exception:
+        return 0.0
 
 
 def _accelerate_available() -> bool:
@@ -505,6 +518,36 @@ def _patch_neuralset_hf_text_runtime() -> None:
     LOGGER.info("neuralset HuggingFaceText Accelerate/offload patch applied")
 
 
+def _patch_exca_inflight_worker_identity() -> None:
+    """A persisted cache claim must belong to this incarnation of its PID."""
+    from exca.cachedict.inflight import WorkerInfo
+
+    if getattr(WorkerInfo, "_pitchscore_identity_patched", False):
+        return
+    original_is_alive = WorkerInfo.is_alive
+
+    def is_alive(self):
+        if not original_is_alive(self):
+            return False
+        if self.job_id is not None or self.claimed_at is None:
+            return True
+        try:
+            stat = Path(f"/proc/{self.pid}/stat").read_text()
+            start_ticks = int(stat.rsplit(")", 1)[1].split()[19])
+            boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                        if line.startswith("btime "))
+            started_at = boot + start_ticks / os.sysconf("SC_CLK_TCK")
+        except FileNotFoundError:
+            return not Path("/proc").is_dir()
+        except (OSError, ValueError, IndexError, StopIteration):
+            return True
+        # /proc btime has one-second precision; keep claims made as the process starts.
+        return started_at <= self.claimed_at + 1.0
+
+    WorkerInfo.is_alive = is_alive
+    WorkerInfo._pitchscore_identity_patched = True
+
+
 def _patch_tribe_text_model_lifetime() -> None:
     """Honor our existing unload policy: upstream frees the text encoder after every pitch."""
     import importlib
@@ -542,6 +585,46 @@ TRIBE_PREDICTION_SUBJECT_BASIS = "average_subject"
 TRIBE_CORTICAL_MESH = "fsaverage5"
 TRIBE_HEMODYNAMIC_LAG_SECONDS = 5.0
 TRIBE_RESPONSE_KIND = "tribe_predicted_fmri_analogue"
+
+
+class PredictionArray(np.ndarray):
+    """Keep per-request scalar provenance while preserving the public ndarray API.
+
+    Views, indexing and numeric transformations discard attribution. Only an
+    explicit unchanged copy retains intervals; no model/segment objects survive.
+    """
+    def __new__(cls, values, metadata):
+        instance = np.asarray(values, dtype=np.float32).view(cls)
+        instance._prediction_metadata = copy.deepcopy(metadata)
+        return instance
+
+    def __array_finalize__(self, source):
+        self._prediction_metadata = {}
+
+    @property
+    def prediction_metadata(self):
+        return copy.deepcopy(self._prediction_metadata)
+
+    def copy(self, order="C"):
+        return PredictionArray(np.asarray(self).copy(order=order), self._prediction_metadata)
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        return np.asarray(value) if isinstance(value, np.ndarray) else value
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        inputs = tuple(np.asarray(item) if isinstance(item, PredictionArray) else item for item in inputs)
+        if "out" in kwargs:
+            for item in kwargs["out"]:
+                if isinstance(item, PredictionArray):
+                    item._prediction_metadata = {}
+            kwargs["out"] = tuple(np.asarray(item) if isinstance(item, PredictionArray) else item for item in kwargs["out"])
+        return getattr(ufunc, method)(*inputs, **kwargs)
+
+
+def _prediction_bytes(predictions):
+    metadata = getattr(predictions, "prediction_metadata", {})
+    return int(predictions.nbytes) + len(json.dumps(metadata, ensure_ascii=False).encode())
 
 
 def _round_seconds(value: float) -> float:
@@ -642,6 +725,10 @@ def _prediction_cache_key(message: str) -> str:
             "text_model": TRIBE_TEXT_MODEL,
             "text_input_mode": TRIBE_TEXT_INPUT_MODE,
             "direct_text_language": TRIBE_DIRECT_TEXT_LANGUAGE,
+            "mock": TRIBE_ALLOW_MOCK,
+            "device": TRIBE_DEVICE,
+            "text_device": _runtime_text_device_override or TRIBE_TEXT_DEVICE,
+            "text_batch_size": str(_runtime_text_batch_size_override or TRIBE_TEXT_BATCH_SIZE),
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -665,11 +752,13 @@ def _store_prediction(message: str, predictions: np.ndarray) -> None:
     if TRIBE_PREDICTION_CACHE_SIZE <= 0:
         return
     key = _prediction_cache_key(message)
-    prediction = np.asarray(predictions, dtype=np.float32).copy()
-    if TRIBE_PREDICTION_CACHE_MAX_BYTES and prediction.nbytes > TRIBE_PREDICTION_CACHE_MAX_BYTES:
+    prediction = (predictions.copy() if isinstance(predictions, PredictionArray)
+                  else np.asarray(predictions, dtype=np.float32).copy())
+    entry_bytes = _prediction_bytes(prediction)
+    if TRIBE_PREDICTION_CACHE_MAX_BYTES and entry_bytes > TRIBE_PREDICTION_CACHE_MAX_BYTES:
         LOGGER.info(
             "Skipping prediction cache entry because it is larger than cache budget: bytes=%s budget=%s",
-            prediction.nbytes,
+            entry_bytes,
             TRIBE_PREDICTION_CACHE_MAX_BYTES,
         )
         return
@@ -677,9 +766,9 @@ def _store_prediction(message: str, predictions: np.ndarray) -> None:
     with _prediction_cache_lock:
         previous = _prediction_cache.pop(key, None)
         if previous is not None:
-            _prediction_cache_bytes = max(0, _prediction_cache_bytes - int(previous.nbytes))
+            _prediction_cache_bytes = max(0, _prediction_cache_bytes - _prediction_bytes(previous))
         _prediction_cache[key] = prediction
-        _prediction_cache_bytes += int(prediction.nbytes)
+        _prediction_cache_bytes += entry_bytes
         _prediction_cache.move_to_end(key)
         while (
             len(_prediction_cache) > TRIBE_PREDICTION_CACHE_SIZE
@@ -689,7 +778,7 @@ def _store_prediction(message: str, predictions: np.ndarray) -> None:
             )
         ):
             _, evicted = _prediction_cache.popitem(last=False)
-            _prediction_cache_bytes = max(0, _prediction_cache_bytes - int(evicted.nbytes))
+            _prediction_cache_bytes = max(0, _prediction_cache_bytes - _prediction_bytes(evicted))
 
 
 def _clear_prediction_cache() -> None:
@@ -724,6 +813,7 @@ def _load_model() -> Any:
         # Real model loading
         try:
             _patch_exca_no_value_alias()
+            _patch_exca_inflight_worker_identity()
             _patch_whisperx_runtime()
             _patch_neuralset_hf_text_runtime()
             _patch_tribe_text_model_lifetime()
@@ -781,7 +871,7 @@ def _load_model() -> Any:
             LOGGER.info("TRIBE model loaded successfully")
             return _model
         except Exception as exc:
-            LOGGER.error("Failed to load TRIBE model: %s", exc)
+            LOGGER.error("%s %s", _error_code_for_exception(exc), type(exc).__name__)
             raise
 
 
@@ -804,9 +894,17 @@ def is_text_model_loaded() -> bool:
 
 def load_runtime_models() -> None:
     """Warm the same cached encoder used by scoring, without scoring a dummy pitch."""
-    model = get_model()
-    if not TRIBE_ALLOW_MOCK:
-        model.data.text_feature.model
+    try:
+        if TRIBE_ALLOW_MOCK:
+            get_model()
+        else:
+            get_model().data.text_feature.model
+    except Exception as exc:
+        if not _is_cuda_oom(exc):
+            raise
+        _clear_oom_frames(exc)
+        unload_model()
+        raise GpuOutOfMemoryError from None
 
 
 def _text_feature_metadata() -> dict[str, Any]:
@@ -846,7 +944,6 @@ def unload_model(*, text_device: str | None = None, text_batch_size: int | None 
         _runtime_text_device_override = text_device
         _runtime_text_batch_size_override = text_batch_size
         _loaded_runtime_config = {}
-        _clear_prediction_cache()
     del old_model
     _release_cuda_cache()
 
@@ -877,6 +974,16 @@ def _is_cuda_oom(exc: BaseException) -> bool:
     return False
 
 
+def _clear_oom_frames(exc: BaseException) -> None:
+    # Ended inference frames retain model/tensors until the exception is released.
+    cause: BaseException | None = exc
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        traceback.clear_frames(cause.__traceback__)
+        cause = cause.__cause__ or cause.__context__
+
+
 # ── Text scoring ──
 
 
@@ -889,6 +996,10 @@ def write_text_asset(text: str) -> Path:
 
 
 _WORD_RE = re.compile(r"\b[\w'-]+\b", flags=re.UNICODE)
+
+
+def count_words(text: str) -> int:
+    return len(_WORD_RE.findall(text))
 
 
 def build_direct_text_events(text: str) -> pd.DataFrame:
@@ -949,6 +1060,48 @@ def build_direct_text_events(text: str) -> pd.DataFrame:
     return events
 
 
+def _prediction_metadata(message, events, segments, shape):
+    metadata = {"prediction_shape": list(shape), "alignment_status": "model_segments_unavailable",
+                "segment_alignment": [], "hemodynamic_lag_already_compensated": True,
+                "runtime_provenance": {**dict(_loaded_runtime_config), "model_id": TRIBE_MODEL_ID,
+                                       "text_input_mode": TRIBE_TEXT_INPUT_MODE,
+                                       "mode": "mock" if TRIBE_ALLOW_MOCK else "model"},
+                **_timing_metadata_for_input_mode(TRIBE_TEXT_INPUT_MODE)}
+    if len(shape) != 2 or not isinstance(segments, (list, tuple)) or len(segments) != shape[0]:
+        return metadata
+    words = []
+    if isinstance(events, pd.DataFrame) and "type" in events:
+        for row in events.loc[events["type"] == "Word"].to_dict("records"):
+            try:
+                start, duration = float(row["start"]), float(row["duration"])
+                char = int(row["sentence_char"])
+                token = str(row["text"])
+                if (not np.isfinite([start, duration]).all() or duration < 0 or char < 0
+                        or (TRIBE_TEXT_INPUT_MODE != "direct" and row.get("sentence") != message)
+                        or message[char:char + len(token)] != token):
+                    continue
+                words.append((start, start + duration, char, char + len(token), str(row.get("timeline", "default"))))
+            except (ValueError, TypeError, KeyError, OverflowError):
+                continue
+    intervals = []
+    for segment in segments:
+        try:
+            start, duration = float(segment.start), float(segment.duration)
+            timeline = str(segment.timeline)
+            if not np.isfinite([start, duration]).all() or duration <= 0:
+                return metadata
+        except (ValueError, TypeError, AttributeError):
+            return metadata
+        stop = start + duration
+        overlapping = [word for word in words if word[4] == timeline and word[0] < stop - 1e-8 and word[1] > start + 1e-8]
+        interval = {"start_seconds": start, "stop_seconds": stop, "timeline": timeline}
+        if overlapping:
+            interval.update(start_char=min(word[2] for word in overlapping), stop_char=max(word[3] for word in overlapping))
+        intervals.append(interval)
+    metadata.update(segment_alignment=intervals, alignment_status="model_segment_event_overlap" if words else "model_intervals_only")
+    return metadata
+
+
 def _score_text_once(message: str, *, retry_index: int) -> tuple[np.ndarray, dict[str, Any]]:
     """Run TRIBE text scoring and return raw prediction matrix."""
     total_start = time.perf_counter()
@@ -973,7 +1126,7 @@ def _score_text_once(message: str, *, retry_index: int) -> tuple[np.ndarray, dic
                 pass
     events_seconds = time.perf_counter() - events_start
     event_count = int(len(events))
-    word_count = int((events["type"] == "Word").sum()) if "type" in events else len(_WORD_RE.findall(message))
+    word_count = int((events["type"] == "Word").sum()) if "type" in events else count_words(message)
     timing_metadata = _timing_metadata_for_input_mode(TRIBE_TEXT_INPUT_MODE)
     if isinstance(events, pd.DataFrame):
         timing_metadata.update(
@@ -996,6 +1149,8 @@ def _score_text_once(message: str, *, retry_index: int) -> tuple[np.ndarray, dic
         # model.predict returns (predictions, segments) tuple for real model
         predictions = result[0] if isinstance(result, tuple) else result
         predictions = np.asarray(predictions, dtype=np.float32)
+        predictions = PredictionArray(predictions, _prediction_metadata(
+            message, events, result[1] if isinstance(result, tuple) and len(result) > 1 else None, predictions.shape))
         metrics = {
             "ok": True,
             "scored_at": _now_iso(),
@@ -1046,7 +1201,7 @@ def score_text(message: str) -> np.ndarray:
             "cache_hit": True,
             "fallback_used": False,
             "input_chars": len(message),
-            "word_count": len(_WORD_RE.findall(message)),
+            "word_count": count_words(message),
             "segments": int(cached.shape[0]) if cached.ndim >= 1 else 0,
             "voxel_count": int(cached.shape[1]) if cached.ndim >= 2 else 1,
             **_timing_metadata_for_input_mode(TRIBE_TEXT_INPUT_MODE),
@@ -1055,7 +1210,7 @@ def score_text(message: str) -> np.ndarray:
             "predict_seconds": 0.0,
             "total_seconds": 0.0,
             "runtime": dict(_loaded_runtime_config),
-            "cuda_memory_gb": _cuda_memory_metrics_gb(),
+            "cuda_memory_gb": None,
             "failed_attempts": [],
         }
         _set_last_score_metrics(metrics)
@@ -1065,6 +1220,7 @@ def score_text(message: str) -> np.ndarray:
     fallback_devices = _parse_oom_fallback_devices()
     failed_attempts: list[dict[str, Any]] = []
     retry_index = 0
+    cuda_batch_retried = False
 
     while True:
         attempt_start = time.perf_counter()
@@ -1091,12 +1247,20 @@ def score_text(message: str) -> np.ndarray:
             failed_attempts.append(failed_attempt)
 
             next_device = None
+            next_batch_size = TRIBE_OOM_FALLBACK_TEXT_BATCH_SIZE
             loaded_text_device = _loaded_runtime_config.get("text_device")
-            while fallback_devices:
-                candidate = fallback_devices.pop(0)
-                if candidate != loaded_text_device:
-                    next_device = candidate
-                    break
+            loaded_text_batch_size = _loaded_runtime_config.get("text_batch_size", 0)
+            if cuda_oom:
+                _clear_oom_frames(exc)
+                if loaded_text_device == "cuda" and loaded_text_batch_size > 1 and not cuda_batch_retried:
+                    next_device, next_batch_size = "cuda", 1
+                    cuda_batch_retried = True
+                else:
+                    while fallback_devices:
+                        candidate = fallback_devices.pop(0)
+                        if candidate != loaded_text_device:
+                            next_device = candidate
+                            break
 
             if not cuda_oom or next_device is None:
                 _set_last_score_metrics(
@@ -1104,21 +1268,23 @@ def score_text(message: str) -> np.ndarray:
                         "ok": False,
                         "scored_at": _now_iso(),
                         "input_chars": len(message),
-                        "word_count": len(_WORD_RE.findall(message)),
+                        "word_count": count_words(message),
                         "failed_attempts": failed_attempts,
                     }
                 )
+                if cuda_oom:
+                    unload_model(text_device=loaded_text_device, text_batch_size=loaded_text_batch_size or None)
+                    raise GpuOutOfMemoryError from None
                 raise
 
             retry_index += 1
             LOGGER.warning(
-                "CUDA OOM while scoring; unloading TRIBE and retrying with text features on %s",
-                next_device,
-                exc_info=True,
+                "gpu_oom %s",
+                type(exc).__name__,
             )
             unload_model(
                 text_device=next_device,
-                text_batch_size=TRIBE_OOM_FALLBACK_TEXT_BATCH_SIZE,
+                text_batch_size=next_batch_size,
             )
 
 
@@ -1282,6 +1448,9 @@ def summarize_fmri_output(
     *,
     text_input_mode: str | None = None,
 ) -> dict[str, Any]:
+    metadata = getattr(predictions, "prediction_metadata", {})
+    original = np.asarray(predictions)
+    prediction_finite = bool(np.isfinite(original).all())
     predictions = _coerce_prediction_matrix(predictions)
     mode = text_input_mode or TRIBE_TEXT_INPUT_MODE
     try:
@@ -1290,11 +1459,25 @@ def summarize_fmri_output(
         LOGGER.warning("Rust fMRI summary failed; using Python fallback: %s", exc)
         native_summary = None
     if native_summary is not None:
-        return {**native_summary, **_text_feature_metadata()}
-    return _summarize_fmri_output_from_matrix(
-        predictions,
-        text_input_mode=text_input_mode,
-    )
+        summary = {**native_summary, **_text_feature_metadata()}
+    else:
+        summary = _summarize_fmri_output_from_matrix(predictions, text_input_mode=text_input_mode)
+    return _add_empirical_summary(summary, original, metadata, prediction_finite)
+
+
+def _add_empirical_summary(summary, original, metadata, prediction_finite=True):
+    if metadata and metadata.get("prediction_shape") != list(original.shape):
+        metadata = {}
+    runtime = metadata.get("runtime_provenance", {**dict(_loaded_runtime_config), "model_id": TRIBE_MODEL_ID,
+                                                "text_input_mode": TRIBE_TEXT_INPUT_MODE,
+                                                "mode": "mock" if TRIBE_ALLOW_MOCK else "model"})
+    summary.update(metadata)
+    if metadata:
+        encoder = runtime.get("text_model")
+        summary.update(text_feature_model=encoder, expected_text_feature_model=TRIBE_CHECKPOINT_TEXT_MODEL,
+                       text_feature_compatible=encoder == TRIBE_CHECKPOINT_TEXT_MODEL)
+    summary["empirical_evidence"] = regional_evidence(original, runtime, prediction_finite=prediction_finite)
+    return summary
 
 
 # ── Persuasion signal derivation ──
@@ -1437,6 +1620,9 @@ def analyze_predictions(
     matrix.  The Python fallback keeps the same behavior for development,
     tests, and deployments where the optional native module is not installed.
     """
+    metadata = getattr(predictions, "prediction_metadata", {})
+    original = np.asarray(predictions)
+    prediction_finite = bool(np.isfinite(original).all())
     matrix = _coerce_prediction_matrix(predictions)
     mode = text_input_mode or TRIBE_TEXT_INPUT_MODE
     try:
@@ -1446,7 +1632,7 @@ def analyze_predictions(
         native_analysis = None
     if native_analysis is not None:
         raw_features, fmri_summary, neural_signals = native_analysis
-        return raw_features, {**fmri_summary, **_text_feature_metadata()}, neural_signals
+        return raw_features, _add_empirical_summary({**fmri_summary, **_text_feature_metadata()}, original, metadata, prediction_finite), neural_signals
 
     raw_features = _extract_features_from_matrix(matrix)
     fmri_summary = _summarize_fmri_output_from_matrix(
@@ -1454,4 +1640,4 @@ def analyze_predictions(
         text_input_mode=mode,
     )
     neural_signals = _derive_persuasion_signals_from_features(raw_features)
-    return raw_features, fmri_summary, neural_signals
+    return raw_features, _add_empirical_summary(fmri_summary, original, metadata, prediction_finite), neural_signals

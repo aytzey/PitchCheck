@@ -8,6 +8,8 @@ services:
     init: true
     runtime: nvidia
     cpus: 4
+    cpu_shares: 128
+    oom_score_adj: 500
     mem_limit: 12g
     memswap_limit: 12g
     pids_limit: 256
@@ -29,7 +31,7 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       TRIBE_MODEL_ID: facebook/tribev2
       TRIBE_DEVICE: cuda
-      TRIBE_TEXT_DEVICE: auto
+      TRIBE_TEXT_DEVICE: cuda
       TRIBE_TEXT_BATCH_SIZE: "4"
       TRIBE_TEXT_INPUT_MODE: direct
       TRIBE_CACHE_DIR: /models
@@ -37,7 +39,7 @@ services:
       HUGGINGFACE_HUB_CACHE: /models/huggingface/hub
       XDG_CACHE_HOME: /models/.cache
       HF_HUB_OFFLINE: "1"
-      TRIBE_CUDA_MEMORY_LIMIT_GB: "8"
+      TRIBE_CUDA_MEMORY_LIMIT_GB: "10"
       TRIBE_PREDICTION_CACHE_SIZE: "8"
       TRIBE_PREDICTION_CACHE_MAX_BYTES: "67108864"
       TRIBE_MAX_SCORE_CONCURRENCY: "1"
@@ -46,7 +48,7 @@ services:
       TRIBE_SCORE_TIMEOUT_SECONDS: "900"
       TRIBE_LLM_TIMEOUT_SECONDS: "180"
       TRIBE_IDLE_UNLOAD_SECONDS: "600"
-      TRIBE_OOM_FALLBACK_TEXT_DEVICE: accelerate,cpu
+      TRIBE_OOM_FALLBACK_TEXT_DEVICE: none
       TRIBE_ACCELERATE_MAX_GPU_MEMORY_GB: auto
       TRIBE_ACCELERATE_MAX_CPU_MEMORY_GB: "8"
       TRIBE_ACCELERATE_OFFLOAD_FOLDER: /models/offload

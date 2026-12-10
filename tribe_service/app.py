@@ -5,7 +5,6 @@ import logging
 import os
 import asyncio
 import contextlib
-import time
 from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -30,6 +29,8 @@ from tribe_service.schemas import (
 from tribe_service.engine import (
     score_text,
     analyze_predictions,
+    count_words,
+    cuda_reserved_gb,
     is_model_loaded,
     is_text_model_loaded,
     load_runtime_models,
@@ -40,6 +41,17 @@ from tribe_service.engine import (
     TRIBE_MODEL_ID,
     TRIBE_TEXT_INPUT_MODE,
     TRIBE_ALLOW_MOCK,
+    _resolve_device,
+)
+from tribe_service.gpu_arbiter import (
+    GpuArbiter,
+    ScoreQueueTimeoutError,
+    ScoreRunTimeoutError,
+    TRIBE_IDLE_UNLOAD_SECONDS,
+    TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS,
+    await_worker,
+    log_worker_error,
+    read_nvidia_smi,
 )
 from tribe_service.llm_layer import (
     interpret_persuasion,
@@ -57,6 +69,8 @@ from tribe_service.auth import (
     InvalidCredentialUpdateError,
     InvalidCredentialsError,
 )
+from tribe_service.errors import PitchError
+from tribe_service.mcp import MAX_BODY_BYTES as MCP_MAX_BODY_BYTES, Job, McpAuthMiddleware, McpJobs, router as mcp_router
 
 LOGGER = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -77,29 +91,26 @@ def _env_float(name: str, default: float, minimum: float) -> float:
 
 
 TRIBE_SCORE_TIMEOUT_SECONDS = _env_float("TRIBE_SCORE_TIMEOUT_SECONDS", 900.0, 1.0)
-TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS = _env_float("TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS", 30.0, 0.1)
-TRIBE_MAX_SCORE_CONCURRENCY = _env_int("TRIBE_MAX_SCORE_CONCURRENCY", 1, 1)
 TRIBE_MAX_LLM_CONCURRENCY = _env_int("TRIBE_MAX_LLM_CONCURRENCY", 2, 1)
 TRIBE_LLM_TIMEOUT_SECONDS = _env_float("TRIBE_LLM_TIMEOUT_SECONDS", 180.0, 1.0)
-TRIBE_IDLE_UNLOAD_SECONDS = _env_float("TRIBE_IDLE_UNLOAD_SECONDS", 600.0, 0.0)
 MAX_REQUEST_BODY_BYTES = _env_int("PITCHCHECK_MAX_REQUEST_BODY_BYTES", 128 * 1024, 1024)
 
-_score_lock = asyncio.Semaphore(TRIBE_MAX_SCORE_CONCURRENCY)
 _llm_lock = asyncio.Semaphore(TRIBE_MAX_LLM_CONCURRENCY)
 _worker_tasks: set[asyncio.Task] = set()
 _bearer = HTTPBearer(auto_error=False)
-_pipeline_lock = asyncio.Lock()
-_active_scores = 0
-_last_runtime_activity = time.monotonic()
-_idle_unload_task: asyncio.Task | None = None
 
 
-class ScoreQueueTimeoutError(TimeoutError):
-    """Raised when a score request cannot enter the bounded queue in time."""
+def _read_service_gpu():
+    if TRIBE_ALLOW_MOCK or TRIBE_DEVICE not in {"auto", "cuda"}:
+        return None
+    reading = read_nvidia_smi()
+    return reading if _resolve_device() == "cuda" else None
 
 
-class ScoreRunTimeoutError(TimeoutError):
-    """Raised when TRIBE keeps running past the client-facing timeout."""
+gpu_arbiter = GpuArbiter(
+    reader=_read_service_gpu, is_loaded=is_model_loaded,
+    reserved_gb=cuda_reserved_gb, unload_model=unload_model,
+)
 
 
 class RequestBodyLimitMiddleware:
@@ -112,6 +123,7 @@ class RequestBodyLimitMiddleware:
         if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}:
             return await self.app(scope, receive, send)
         body = bytearray()
+        limit = min(MAX_REQUEST_BODY_BYTES, MCP_MAX_BODY_BYTES) if scope.get("state", {}).get("mcp_owner") else MAX_REQUEST_BODY_BYTES
         try:
             async with asyncio.timeout(15):
                 while True:
@@ -119,7 +131,7 @@ class RequestBodyLimitMiddleware:
                     if event["type"] == "http.disconnect":
                         return
                     chunk = event.get("body", b"")
-                    if len(body) + len(chunk) > MAX_REQUEST_BODY_BYTES:
+                    if len(body) + len(chunk) > limit:
                         return await JSONResponse({"detail": "Request body too large."}, 413)(scope, receive, send)
                     body.extend(chunk)
                     if not event.get("more_body", False):
@@ -141,7 +153,6 @@ class RequestBodyLimitMiddleware:
 
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
-    global _idle_unload_task
     LOGGER.info(
         "PitchScore TRIBE service starting - model=%s device=%s openrouter=%s auth=%s idle_unload=%ss",
         TRIBE_MODEL_ID,
@@ -150,19 +161,18 @@ async def lifespan(_: FastAPI):
         AUTH_STORE.status(),
         TRIBE_IDLE_UNLOAD_SECONDS,
     )
-    if TRIBE_IDLE_UNLOAD_SECONDS > 0:
-        _idle_unload_task = asyncio.create_task(_idle_unload_loop())
+    monitor = asyncio.create_task(gpu_arbiter.monitor())
     try:
         yield
     finally:
-        if _idle_unload_task:
-            _idle_unload_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await _idle_unload_task
-            _idle_unload_task = None
+        await mcp_jobs.close()
+        monitor.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await monitor
         if _worker_tasks:
             await asyncio.gather(*tuple(_worker_tasks), return_exceptions=True)
-        await _unload_pipeline("shutdown")
+        await gpu_arbiter.drain()
+        await gpu_arbiter.unload("shutdown")
 
 
 app = FastAPI(
@@ -184,6 +194,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+app.add_middleware(McpAuthMiddleware, verify=lambda token: AUTH_STORE.verify_agent_token(token))
 
 
 def _auth_error(error: Exception) -> HTTPException:
@@ -200,139 +211,67 @@ def _token_from_credentials(credentials: HTTPAuthorizationCredentials | None) ->
     return credentials.credentials if credentials else None
 
 
-def _idle_for_seconds() -> float:
-    return max(0.0, time.monotonic() - _last_runtime_activity)
+def _pipeline_status() -> dict:
+    return {
+        "model_loaded": is_model_loaded(),
+        "text_model_loaded": is_text_model_loaded(),
+        "active_scores": gpu_arbiter.active_scores,
+        "idle_for_seconds": round(gpu_arbiter.idle_seconds, 3),
+        "idle_unload_seconds": TRIBE_IDLE_UNLOAD_SECONDS,
+    }
 
 
-async def _begin_runtime_activity() -> None:
-    global _active_scores, _last_runtime_activity
-    async with _pipeline_lock:
-        _active_scores += 1
-        _last_runtime_activity = time.monotonic()
-
-
-async def _finish_runtime_activity() -> None:
-    global _active_scores, _last_runtime_activity
-    async with _pipeline_lock:
-        _active_scores = max(0, _active_scores - 1)
-        _last_runtime_activity = time.monotonic()
-
-
-async def _pipeline_status() -> dict:
-    async with _pipeline_lock:
-        return {
-            "model_loaded": is_model_loaded(),
-            "text_model_loaded": is_text_model_loaded(),
-            "active_scores": _active_scores,
-            "idle_for_seconds": round(_idle_for_seconds(), 3),
-            "idle_unload_seconds": TRIBE_IDLE_UNLOAD_SECONDS,
-        }
-
-
-async def _unload_pipeline(reason: str) -> dict:
-    # The worker keeps the pipeline lock even if the phone disconnects mid-unload.
-    task = asyncio.create_task(_perform_unload_pipeline(reason))
-    _worker_tasks.add(task)
-    task.add_done_callback(_worker_tasks.discard)
+async def _run_with_backpressure(function, *args, lock, timeout, **kwargs):
     try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        task.add_done_callback(_log_detached_worker_result)
-        raise
-
-
-async def _perform_unload_pipeline(reason: str) -> dict:
-    async with _pipeline_lock:
-        if _active_scores > 0:
-            return {
-                "ok": False,
-                "unloaded": False,
-                "reason": "score_in_progress",
-                "active_scores": _active_scores,
-                "model_loaded": is_model_loaded(),
-            }
-        was_loaded = is_model_loaded()
-        if was_loaded:
-            await run_in_threadpool(unload_model)
-        return {
-            "ok": True,
-            "unloaded": was_loaded,
-            "reason": reason,
-            "active_scores": _active_scores,
-            "model_loaded": is_model_loaded(),
-        }
-
-
-def _log_detached_worker_result(task: asyncio.Task) -> None:
-    try:
-        exception = task.exception()
-    except asyncio.CancelledError:
-        exception = None
-    if exception is not None:
-        LOGGER.warning(
-            "Detached worker finished with %s",
-            exception.__class__.__name__,
-        )
-
-
-async def _run_with_backpressure(function, *args, lock, timeout, track_runtime=False, **kwargs):
-    try:
-        await asyncio.wait_for(
-            lock.acquire(),
-            timeout=TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS,
-        )
-    except asyncio.TimeoutError as exc:
+        await asyncio.wait_for(lock.acquire(), timeout=TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS)
+    except TimeoutError as exc:
         raise ScoreQueueTimeoutError from exc
 
     async def run_worker():
-        runtime_started = False
         try:
-            if track_runtime:
-                await _begin_runtime_activity()
-                runtime_started = True
             return await run_in_threadpool(function, *args, **kwargs)
         finally:
-            if runtime_started:
-                await _finish_runtime_activity()
             lock.release()
 
-    # The worker owns its slot; HTTP timeout/cancellation cannot stop a running thread.
-    score_task = asyncio.create_task(run_worker())
-    _worker_tasks.add(score_task)
-    score_task.add_done_callback(_worker_tasks.discard)
-    try:
-        return await asyncio.wait_for(
-            asyncio.shield(score_task),
-            timeout=timeout,
-        )
-    except asyncio.TimeoutError as exc:
-        score_task.add_done_callback(_log_detached_worker_result)
-        raise ScoreRunTimeoutError from exc
-    except asyncio.CancelledError:
-        score_task.add_done_callback(_log_detached_worker_result)
-        raise
+    task = asyncio.create_task(run_worker())
+    _worker_tasks.add(task)
+    task.add_done_callback(_worker_tasks.discard)
+    return await await_worker(task, timeout)
 
 
-async def _score_text_with_backpressure(message: str):
-    return await _run_with_backpressure(
-        score_text, message, lock=_score_lock, timeout=TRIBE_SCORE_TIMEOUT_SECONDS,
-        track_runtime=True,
+async def _run_interactive(function, *args, words: int, loading: bool = False):
+    return await gpu_arbiter.run(
+        function, *args, priority="interactive", words=words, loading=loading,
+        queue_timeout=TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS, timeout=TRIBE_SCORE_TIMEOUT_SECONDS,
     )
 
 
-async def _idle_unload_loop() -> None:
-    if TRIBE_IDLE_UNLOAD_SECONDS <= 0:
-        return
-    interval = min(60.0, max(5.0, TRIBE_IDLE_UNLOAD_SECONDS / 4))
-    while True:
-        await asyncio.sleep(interval)
-        if not is_model_loaded():
-            continue
-        async with _pipeline_lock:
-            should_unload = _active_scores == 0 and _idle_for_seconds() >= TRIBE_IDLE_UNLOAD_SECONDS
-        if should_unload:
-            LOGGER.info("Unloading idle TRIBE pipeline after %.1fs", _idle_for_seconds())
-            await _unload_pipeline("idle_timeout")
+async def _score_text_with_backpressure(message: str):
+    return await _run_interactive(score_text, message, words=count_words(message))
+
+
+def _service_error(exc: Exception, *, detail: str, status: int, queue_detail: str, timeout_detail: str):
+    reason = exc.reason if isinstance(exc, PitchError) else "internal_error"
+    if reason == "queue_timeout":
+        status, detail = 429, queue_detail
+    elif reason == "timeout":
+        status, detail = 504, timeout_detail
+    elif reason == "gpu_busy":
+        status, detail = 503, "The GPU is busy. Try again shortly."
+    elif reason == "gpu_oom":
+        status, detail = 503, "The GPU ran out of memory. Try again shortly."
+    elif isinstance(exc, RuntimeError) and "API key is missing" in str(exc):
+        status, detail, reason = 503, "OpenRouter API key is missing.", "llm_unavailable"
+    elif reason.startswith("llm_"):
+        status, detail = 502, "The language model could not complete the request."
+    elif reason == "validation_rejected":
+        status, detail = 422, "The result did not pass validation."
+    else:
+        reason = "internal_error"
+    headers = {"Retry-After": "5"} if reason in {"queue_timeout", "gpu_busy", "gpu_oom"} else None
+    gpu_arbiter.record_reason(reason)
+    log_worker_error(exc, reason)
+    return JSONResponse({"detail": detail, "reason": reason}, status_code=status, headers=headers)
 
 
 def require_auth(
@@ -353,9 +292,10 @@ async def health():
         "model_id": TRIBE_MODEL_ID,
         "device": TRIBE_DEVICE,
         "model_loaded": is_model_loaded(),
-        "pipeline": await _pipeline_status(),
+        "pipeline": _pipeline_status(),
         "runtime": runtime_config(),
-        "max_score_concurrency": TRIBE_MAX_SCORE_CONCURRENCY,
+        "max_score_concurrency": 1,
+        "gpu": gpu_arbiter.status(),
         "score_queue_timeout_seconds": TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS,
         "openrouter_enabled": OPENROUTER_ENABLED,
     }
@@ -394,33 +334,30 @@ def auth_logout(
     return {"ok": True}
 
 
+async def _interpret_scored_pitch(predictions, message: str, persona: str, platform: str,
+                                  openrouter_model: str | None = None):
+    raw_features, fmri_data, neural_signals = await run_in_threadpool(
+        analyze_predictions, predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE,
+    )
+    llm_result = await _run_with_backpressure(
+        interpret_persuasion,
+        lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS,
+        message=message, persona=persona, platform=platform,
+        neural_signals=neural_signals, raw_features=raw_features, fmri_summary=fmri_data,
+        openrouter_model=openrouter_model,
+    )
+    return llm_result, fmri_data, neural_signals
+
+
 @app.post("/score")
 async def score_pitch(request: PitchScoreRequest, _: str = Depends(require_auth)):
     """Score a sales pitch for persuasion effectiveness against a target persona."""
     try:
-        # 1. Run TRIBE text scoring
         predictions = await _score_text_with_backpressure(request.message)
-
-        # 2. Extract raw features, fMRI summary, and neural signals.
-        raw_features, fmri_data, neural_signals = await run_in_threadpool(
-            analyze_predictions, predictions,
-            text_input_mode=TRIBE_TEXT_INPUT_MODE,
+        llm_result, fmri_data, neural_signals = await _interpret_scored_pitch(
+            predictions, request.message, request.persona, request.platform, request.open_router_model,
         )
 
-        # 3. LLM interpretation or deterministic neural-only report.
-        llm_result = await _run_with_backpressure(
-            interpret_persuasion,
-            lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS,
-            message=request.message,
-            persona=request.persona,
-            platform=request.platform,
-            neural_signals=neural_signals,
-            raw_features=raw_features,
-            fmri_summary=fmri_data,
-            openrouter_model=request.open_router_model,
-        )
-
-        # 4. Assemble PitchScoreReport
         breakdown = [
             BreakdownSection(
                 key=b["key"],
@@ -484,58 +421,52 @@ async def score_pitch(request: PitchScoreRequest, _: str = Depends(require_auth)
 
         return {"report": report.model_dump()}
 
-    except ScoreQueueTimeoutError:
-        LOGGER.warning("Scoring queue timed out")
-        raise HTTPException(
-            status_code=429,
-            headers={"Retry-After": "5"},
-            detail=(
-                "Scoring service is busy. Try again shortly or increase "
-                "TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS."
-            ),
-        )
-    except ScoreRunTimeoutError:
-        LOGGER.warning("Scoring timed out; the running worker retains its slot until completion")
-        raise HTTPException(
-            status_code=504,
-            detail=(
-                "Scoring timed out while processing the request. "
-                "Try again shortly, use a shorter message, or reconnect the runtime."
-            ),
-        )
     except Exception as exc:
-        LOGGER.error("Scoring failed (%s)", type(exc).__name__)
-        raise HTTPException(
-            status_code=500,
+        return _service_error(
+            exc, status=500,
             detail="Scoring failed while running TRIBE. Check service logs for the internal error code.",
+            queue_detail="Scoring service is busy. Try again shortly or increase TRIBE_SCORE_QUEUE_TIMEOUT_SECONDS.",
+            timeout_detail="Scoring timed out while processing the request. "
+                           "Try again shortly, use a shorter message, or reconnect the runtime.",
         )
+
+
+def _measure_refine_text(text: str, persona: str, platform: str, measurement_id: str) -> dict:
+    return _summarize_refine_text(score_text(text), text, persona, platform, measurement_id)
+
+
+def _summarize_refine_text(predictions, text: str, persona: str, platform: str, measurement_id: str) -> dict:
+    raw, fmri, signals = analyze_predictions(predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE)
+    evidence = _augment_persuasion_evidence(text, persona, platform, raw, fmri)
+    return {
+        "id": measurement_id, "message": text,
+        "model_id": TRIBE_MODEL_ID, "mode": "mock" if TRIBE_ALLOW_MOCK else "model",
+        "neural_score": round(evidence_score_from_analysis(signals, evidence), 3),
+        "quality_weight": float((fmri.get("empirical_evidence") or {}).get("quality_weight", 0)),
+        "neural_signals": signals, "neuro_axes": neuro_axes_from_analysis(signals, evidence),
+        "voxel_count": fmri["voxel_count"], "segments": fmri["segments"],
+        "temporal_trace": fmri.get("temporal_trace", []),
+        "temporal_trace_basis": fmri.get("temporal_trace_basis", "unknown"),
+        "text_feature_model": fmri.get("text_feature_model"),
+        "expected_text_feature_model": fmri.get("expected_text_feature_model"),
+        "text_feature_compatible": fmri.get("text_feature_compatible") is True,
+        "response_features": {key: raw[key] for key in (
+            "global_mean_abs", "global_peak_abs", "focus_ratio", "spatial_spread", "sustain_ratio", "arc_ratio",
+        ) if key in raw},
+        "empirical_evidence": fmri.get("empirical_evidence"),
+        "segment_alignment": fmri.get("segment_alignment", []),
+        "alignment_status": fmri.get("alignment_status", "model_segments_unavailable"),
+        "runtime_provenance": fmri.get("runtime_provenance", {}),
+    }
 
 
 def _measure_refine_candidates(message: str, candidates: list[str], persona: str, platform: str,
                                baseline: dict | None = None) -> list[dict]:
-    measurements = [baseline] if baseline is not None else []
-    texts = candidates if baseline is not None else [message, *candidates]
-    for index, text in enumerate(texts, start=1 if baseline is not None else 0):
-        predictions = score_text(text)
-        raw, fmri, signals = analyze_predictions(predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE)
-        evidence = _augment_persuasion_evidence(text, persona, platform, raw, fmri)
-        measurements.append({
-            "id": "original" if index == 0 else f"c{index}", "message": text,
-            "model_id": TRIBE_MODEL_ID, "mode": "mock" if TRIBE_ALLOW_MOCK else "model",
-            "neural_score": round(evidence_score_from_analysis(signals, evidence), 3),
-            "quality_weight": calibration_quality_weight(evidence),
-            "neural_signals": signals, "neuro_axes": neuro_axes_from_analysis(signals),
-            "voxel_count": fmri["voxel_count"], "segments": fmri["segments"],
-            "temporal_trace": fmri.get("temporal_trace", []),
-            "temporal_trace_basis": fmri.get("temporal_trace_basis", "unknown"),
-            "text_feature_model": fmri.get("text_feature_model"),
-            "expected_text_feature_model": fmri.get("expected_text_feature_model"),
-            "text_feature_compatible": fmri.get("text_feature_compatible") is True,
-            "response_features": {key: raw[key] for key in (
-                "global_mean_abs", "global_peak_abs", "focus_ratio", "spatial_spread", "sustain_ratio", "arc_ratio",
-            ) if key in raw},
-        })
-    return measurements
+    source = baseline if baseline is not None else _measure_refine_text(message, persona, platform, "original")
+    return [source, *(
+        _measure_refine_text(text, persona, platform, f"c{index}")
+        for index, text in enumerate(candidates, start=1)
+    )]
 
 
 @app.post("/refine")
@@ -546,9 +477,9 @@ async def refine_pitch(request: PitchRefineRequest, _: str = Depends(require_aut
         if request.jev_strategy:
             if not _openrouter_enabled(request.open_router_model):
                 raise RuntimeError("OpenRouter API key is missing.")
-            baseline = (await _run_with_backpressure(
+            baseline = (await _run_interactive(
                 _measure_refine_candidates, request.message, [], request.persona, request.platform,
-                lock=_score_lock, timeout=TRIBE_SCORE_TIMEOUT_SECONDS, track_runtime=True,
+                words=count_words(request.message),
             ))[0]
             strategy = await _run_with_backpressure(
                 plan_tribe_refinement, request.message, request.persona, request.platform, baseline,
@@ -569,51 +500,78 @@ async def refine_pitch(request: PitchRefineRequest, _: str = Depends(require_aut
             **({"decision_strategy": strategy} if strategy is not None else {}),
         )
         if not result.get("needs_clarification"):
-            measurements = await _run_with_backpressure(
-                _measure_refine_candidates, request.message, result["candidates"], request.persona, request.platform,
-                baseline,
-                lock=_score_lock, timeout=TRIBE_SCORE_TIMEOUT_SECONDS, track_runtime=True,
+            candidates = result["candidates"]
+            texts = candidates if baseline is not None else [request.message, *candidates]
+            measurements = await _run_interactive(
+                _measure_refine_candidates, request.message, candidates, request.persona, request.platform, baseline,
+                words=max(map(count_words, texts), default=0),
             )
             result = await _run_with_backpressure(
                 select_tribe_refinement, request.message, request.persona, request.platform,
                 request.suggestions, result, measurements,
                 [item.model_dump() for item in request.clarification_answers],
+                include_validator_verdicts=True,
                 lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS,
             )
         return PitchRefineResponse(**result).model_dump()
-    except ScoreQueueTimeoutError as exc:
-        raise HTTPException(status_code=429, detail="Refine service is busy. Try again shortly.",
-                            headers={"Retry-After": "5"}) from exc
-    except ScoreRunTimeoutError as exc:
-        raise HTTPException(status_code=504, detail="Refine service timed out.") from exc
-    except RuntimeError as exc:
-        missing_key = "API key is missing" in str(exc)
-        status_code = 503 if missing_key else 502
-        detail = "OpenRouter API key is missing." if missing_key else "Refine candidates could not be measured and validated."
-        LOGGER.warning("Refine failed (%s)", type(exc).__name__)
-        raise HTTPException(status_code=status_code, detail=detail) from exc
     except Exception as exc:
-        LOGGER.error("Refine failed (%s)", type(exc).__name__)
-        raise HTTPException(status_code=500, detail="Refine failed while evaluating candidates.")
+        return _service_error(
+            exc, status=502 if isinstance(exc, RuntimeError) else 500,
+            detail=("Refine candidates could not be measured and validated." if isinstance(exc, RuntimeError)
+                    else "Refine failed while evaluating candidates."),
+            queue_detail="Refine service is busy. Try again shortly.",
+            timeout_detail="Refine service timed out.",
+        )
 
 
 @app.post("/runtime/load")
 async def load_runtime(_: str = Depends(require_auth)):
     try:
-        await _run_with_backpressure(
-            load_runtime_models, lock=_score_lock, timeout=TRIBE_SCORE_TIMEOUT_SECONDS,
-            track_runtime=True,
-        )
-    except ScoreQueueTimeoutError as exc:
-        raise HTTPException(status_code=429, detail="Runtime is busy. Try again shortly.") from exc
-    except ScoreRunTimeoutError as exc:
-        raise HTTPException(status_code=504, detail="Model loading is still running. Check runtime status.") from exc
+        await _run_interactive(load_runtime_models, words=0, loading=True)
     except Exception as exc:
-        LOGGER.error("Runtime load failed (%s)", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Model could not be loaded within the available resources.") from exc
-    return {"ok": True, "pipeline": await _pipeline_status(), "runtime": runtime_config()}
+        return _service_error(
+            exc, status=503, detail="Model could not be loaded within the available resources.",
+            queue_detail="Runtime is busy. Try again shortly.",
+            timeout_detail="Model loading is still running. Check runtime status.",
+        )
+    return {"ok": True, "pipeline": _pipeline_status(), "runtime": runtime_config()}
 
 
 @app.post("/runtime/unload")
 async def unload_runtime(_: str = Depends(require_auth)):
-    return await _unload_pipeline("requested")
+    return await gpu_arbiter.unload("requested")
+
+
+async def _score_mcp_text(job: Job, text: str):
+    job.transition("queued")
+    return await gpu_arbiter.run(
+        score_text, text, priority="background", words=count_words(text), timeout=TRIBE_SCORE_TIMEOUT_SECONDS,
+        on_start=lambda: job.transition("running"), on_blocked=lambda: job.transition("queued", "gpu_busy"),
+    )
+
+
+async def _mcp_score(job: Job, message: str, persona: str, platform: str):
+    predictions = await _score_mcp_text(job, message)
+    job.models.update(tribe=TRIBE_MODEL_ID, mode="mock" if TRIBE_ALLOW_MOCK else "model")
+    report, _, _ = await _interpret_scored_pitch(predictions, message, persona, platform)
+    if model := (report.get("robustness") or {}).get("llm_model"):
+        job.models["report"] = model
+    return report
+
+
+async def _mcp_measure(job: Job, text: str, persona: str, platform: str, measurement_id: str):
+    predictions = await _score_mcp_text(job, text)
+    return await run_in_threadpool(_summarize_refine_text, predictions, text, persona, platform, measurement_id)
+
+
+async def _mcp_llm(function, *args, **kwargs):
+    return await _run_with_backpressure(function, *args, lock=_llm_lock, timeout=TRIBE_LLM_TIMEOUT_SECONDS, **kwargs)
+
+
+async def _unload_mcp_idle_gpu():
+    if not gpu_arbiter.has_work:
+        await gpu_arbiter.unload("idle_timeout")
+
+
+mcp_jobs = McpJobs(score=_mcp_score, measure=_mcp_measure, llm=_mcp_llm, unload_when_idle=_unload_mcp_idle_gpu)
+app.include_router(mcp_router(mcp_jobs))

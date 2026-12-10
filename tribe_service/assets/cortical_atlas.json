@@ -1,0 +1,32 @@
+{
+  "atlas_id": "schaefer2018_100_yeo7_fsaverage5_v1",
+  "asset": "schaefer100_yeo7_fsaverage5.npy",
+  "asset_sha256": "26ee754b4754924394e4bb686f9ae685f8ae0e83b475d73b55612fb9f5fcf2c6",
+  "networks": [
+    "medial_wall",
+    "visual",
+    "somatomotor",
+    "dorsal_attention",
+    "salience_ventral_attention",
+    "limbic",
+    "control",
+    "default"
+  ],
+  "vertex_order": "left_then_right_fsaverage5",
+  "vertices_per_hemisphere": 10242,
+  "source_commit": "634f676630929a71297852d01dd92a287103e861",
+  "license": "MIT (CBIG-LICENSE.txt)",
+  "sources": [
+    {
+      "hemisphere": "lh",
+      "sha256": "b19c45830f473c802db40171d6af745950edccd614d58f1cf5a25d1b2aa6adce",
+      "url": "https://github.com/ThomasYeoLab/CBIG/blob/634f676630929a71297852d01dd92a287103e861/stable_projects/brain_parcellation/Schaefer2018_LocalGlobal/Parcellations/FreeSurfer5.3/fsaverage5/label/lh.Schaefer2018_100Parcels_7Networks_order.annot"
+    },
+    {
+      "hemisphere": "rh",
+      "sha256": "49f7fa5960baca9b291557499a125eb242f3dd17001cc41e5d345d69d3f30c86",
+      "url": "https://github.com/ThomasYeoLab/CBIG/blob/634f676630929a71297852d01dd92a287103e861/stable_projects/brain_parcellation/Schaefer2018_LocalGlobal/Parcellations/FreeSurfer5.3/fsaverage5/label/rh.Schaefer2018_100Parcels_7Networks_order.annot"
+    }
+  ],
+  "model_order_source": "https://github.com/facebookresearch/tribev2/blob/af58661791a351a448a489042a28f6c37e1c14b7/tribev2/utils_fmri.py"
+}

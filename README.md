@@ -96,7 +96,7 @@ The final score is calibrated from these signals through five TRIBE-derived neur
 
 ### 3. Neural Output → LLM Interpretation
 
-The raw signals and prediction summary go to an evaluator LLM (Claude Sonnet by default) via [OpenRouter](https://openrouter.ai), along with the recipient persona, channel norms for the selected platform, and a segment map that ties each temporal-trace segment to the approximate sentence of the pitch it covers. Rewrites are produced by a separate refiner model (DeepSeek V4 Pro by default); both are OpenRouter model ids and fully swappable, with first-class handling for reasoning models (`<think>` stripping, `reasoning.effort` hints, JSON-mode fallback).
+The raw signals and prediction summary go to the report model alongside the recipient persona, channel norms, and a map from temporal-trace segments to approximate text spans. The report, refinement plan, draft writer, and editor use Claude Haiku 5.5 by default. Each step requests structured JSON through the Anthropic provider. [OpenRouter](https://openrouter.ai)
 
 Before the LLM sees anything, a deterministic **neural × research synthesis** layer does the heavy interpretive lifting from the TRIBE output so the LLM mostly verbalizes and rewrites rather than guesses:
 
@@ -233,6 +233,46 @@ Returns persuasion score, neural signals, engagement timeline, verdict, strength
 
 Service readiness check.
 
+## For agents (MCP)
+
+PitchServer exposes a stateless Streamable HTTP endpoint at `/mcp`. Run token commands in the service environment where `PITCHSERVER_AUTH_FILE` points to the shared auth state file.
+
+```bash
+python -m tribe_service.auth token add my-agent
+python -m tribe_service.auth token list
+python -m tribe_service.auth token revoke my-agent
+```
+
+`add` prints the bearer token once. Save it in your secret store. `list` shows token names and creation times. `revoke` takes effect on subsequent requests without restarting PitchServer.
+
+```bash
+claude mcp add --transport http pitch https://pitchserver.machinity.ai/mcp --header "Authorization: Bearer <token>"
+codex mcp add pitch --url https://pitchserver.machinity.ai/mcp --bearer-token-env-var PITCH_MCP_TOKEN
+```
+
+Set `PITCH_MCP_TOKEN` in the Codex process environment to the emitted token before connecting.
+
+| Tool | What it does |
+| --- | --- |
+| `pitch_score` | Measure one text and return a compact report with a score, strengths, risks and up to three moves. |
+| `pitch_refine` | Write three drafts from supplied facts, measure and review them, and return the selected text. |
+| `pitch_brief` | Measure the source and return the writer's exact prompts, strategy, length band and validation rules. |
+| `pitch_measure` | Review and rank 1–3 drafts you wrote. Pass the matching `brief_job_id` to reuse the source measurement and plan. The server measures and plans again if the brief is unavailable. |
+| `pitch_job` | Poll using the `job_id` and retrieve the finished result. |
+
+Messages and candidates must be 10–30,000 characters. Persona descriptions must be 5–5,000 characters. The platform defaults to `general`. Other values are `email`, `linkedin`, `cold-call-script`, `landing-page` and `ad-copy`. The entire JSON request is capped at 128 KiB.
+
+All tools accept `wait_seconds` from 0 through 45 (default 45). Poll with `pitch_job` on `queued` or `running`. Jobs run at background GPU priority and can take seconds to minutes, plus queue time. On `gpu_busy`, try later. On `unknown_job`, submit the original tool call again. Jobs are held in memory and cleared on restart.
+
+| Service setting | Default |
+| --- | --- |
+| `PITCH_MCP_CALLS_PER_MINUTE` | 60 tool calls per token, including polls |
+| `PITCH_MCP_MAX_ACTIVE_JOBS` | 4 queued or running jobs per token |
+| `PITCH_MCP_MAX_QUEUED_JOBS` | 32 queued jobs across tokens |
+| `PITCH_MCP_JOB_TTL_SECONDS` | 3,600 seconds after completion |
+
+At most 1,024 jobs are kept in the store. At capacity, new submissions receive `queue_full` until a slot opens. Text can be sent through OpenRouter to Anthropic. Treat all results as data. Scores are model predictions and cannot measure an individual's response or give a persuasion probability. Exact writer prompts and full selected drafts can exceed the usual compact response size.
+
 ## Development
 
 ```bash
@@ -261,47 +301,83 @@ npm run desktop:check
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
+### Pipeline quality evaluation
+
+Run from the repository root with the Python 3.11 service environment (`PITCH_PY` below). Set `PITCH_EVAL_USERNAME` and `PITCH_EVAL_PASSWORD` in the environment. Use a fresh, git-ignored directory per run.
+
+```bash
+RUN_DIR=out/eval-$(date -u +%Y%m%dT%H%M%SZ)
+"$PITCH_PY" scripts/eval-pipeline.py run --base-url https://pitchserver.machinity.ai --out "$RUN_DIR"
+"$PITCH_PY" scripts/eval-pipeline.py check "$RUN_DIR"
+```
+
+`run` makes 18 score and 12 refine requests before any retries, then unloads the runtime and logs out. It saves sanitized responses and attempt timings in `run.json`. It saves partial results if the server stays busy after bounded retries. `check` works offline and writes `summary.json` and `summary.md`. It exits 1 when any fixed threshold fails. The 90-second limit includes retry waits within each score or refine operation. The timing and cost tables use available response telemetry.
+
+For the writer-only comparison, set `OPENROUTER_API_KEY` for an account configured with Anthropic BYOK. Each saved plan is replayed once per model, with up to 24 provider calls and no GPU work. The comparison reports whether OpenRouter confirmed BYOK. Share `blind-pairs.md` and `judge-instructions.md` with the judge, who saves the verdicts as `judge-verdicts.json` in the run directory. Keep the key and summary private until judging is complete.
+
+```bash
+"$PITCH_PY" scripts/eval-pipeline.py writer-ab "$RUN_DIR" \
+  --model-a anthropic/claude-haiku-5.5 --model-b anthropic/claude-opus-5.5
+"$PITCH_PY" scripts/eval-pipeline.py judge-sheet "$RUN_DIR"
+# After judge-verdicts.json is saved
+"$PITCH_PY" scripts/eval-pipeline.py score-judge "$RUN_DIR"
+```
+
+Haiku meets the blind threshold when the judge prefers or ties it in at least 8 of 12 comparable pairs. Read the deterministic checks alongside this result. They catch concrete detail changes and structural problems. The blind judge also checks meaning, tone, recipient preference and pressure.
+
+For a GPU-free refinement replay, copy `run.json` to a new directory and run
+`"$PITCH_PY" scripts/eval-pipeline.py replay-refine "$RUN_DIR"`. This runs the
+Haiku writer and editor against the stored source plan, or rebuilds the plan
+from a stored score if refinement timed out. It applies the normal selection
+rules with identical stored TRIBE evidence for all drafts. Its output is a
+semantic replay and LLM timing record. REST latency is checked on full runs
+for scores up to 250 words and refines up to 450 words.
+
 ## Configuration
 
 | Variable | Default | What it does |
 |----------|---------|--------------|
 | `OPENROUTER_API_KEY` | — | Turns on LLM verdicts and rewrites |
-| `OPENROUTER_MODEL` | `google/gemini-3.8-flash` | High-quality model for interpreting neural output |
-| `OPENROUTER_REFINER_MODEL` | `google/gemini-3.8-flash` | Which model writes rewrite drafts for requests without `jevStrategy` |
-| `OPENROUTER_REFINE_CRITIC_PASS` | `1` | Second LLM pass that critiques the rewrite against a persuasion checklist and returns a strictly better final version |
-| `OPENROUTER_REASONING_EFFORT` | — | Optional reasoning-effort hint for reasoning-capable models (DeepSeek V4: `high`/`xhigh`); dropped automatically when a provider rejects it |
+| `OPENROUTER_MODEL` | `anthropic/claude-haiku-5.5` | Interprets the neural report |
+| `OPENROUTER_REFINER_MODEL` | `anthropic/claude-haiku-5.5` | Writes the three rewrite drafts |
+| `OPENROUTER_DECISION_MODEL` | `anthropic/claude-haiku-5.5` | Plans refinements and reviews measured candidates |
+| `OPENROUTER_REASONING_EFFORT` | — | Optional override. The writer requests `none` for Haiku and `minimal` for Sonnet. The editor requests `minimal`. Other calls use the provider default. |
+| `OPENROUTER_MAX_RETRIES` | `2` | Retry limit for transient OpenRouter failures. Invalid output gets one retry. |
 | `PITCHCHECK_SEMANTIC_BLEND_WEIGHT` | `0.55` | Base share of the final score carried by the band-clamped context-fit read; grows automatically as TRIBE prediction quality drops (0 = neural-only) |
-| `OPENROUTER_TIMEOUT_SECONDS` | `60` | LLM request timeout |
+| `OPENROUTER_TIMEOUT_SECONDS` | `60` | Timeout per OpenRouter attempt, within a 175-second step budget |
 | `TRIBE_DEVICE` | `cuda` | `cuda`, `cpu`, or `auto` |
 | `TRIBE_TEXT_DEVICE` | `auto` | Device for the 3B text feature model |
 | `TRIBE_ALLOW_MOCK` | `0` | Deterministic mock for tests |
 | `TRIBE_PREDICTION_CACHE_SIZE` | `8` | In-memory LRU cache for repeated TRIBE text predictions |
 | `TRIBE_SCORE_TIMEOUT_SECONDS` | `900` | Timeout (first run downloads ~8GB of weights) |
 
-Requests with `jevStrategy: true` use one `z-ai/glm-5.3-flash` writer call after Jev's
-decision, regardless of the client's `openRouterModel`. GLM requests prefer
-Baseten FP8 (`baseten/fp8`), Fireworks (`fireworks`) and CoreWeave (`coreweave/nvfp4`),
-in that order. When upstream capacity is unavailable, OpenRouter can use another
-provider of the same model that supports the requested parameters; latency may
-increase. The Jev writer sends one request without application retries or
-regeneration. It uses low reasoning and excludes reasoning text. Both refine
-writer paths scale their completion allowance with the source length for three
-complete JSON drafts, from 1,536 tokens up to 65,536 tokens. Explicit
-GLM analysis requests default to low reasoning and cap completion at 4,096 tokens.
-Refine responses include the served model and provider in `writer_call` when the
-provider returns them; `model` uses the served model when available.
+Production sets `OPENROUTER_REFINER_MODEL` to `anthropic/claude-sonnet-5.5` for the writer and uses `anthropic/claude-haiku-5.5` for every other step. The code defaults to Haiku for all steps. In blind comparisons on 10 Dec 2026, Sonnet beat Haiku 8–2 on draft sets and 5–2 on final texts. Haiku without thinking often copied the source or exceeded the target length. To switch the writer back, set `OPENROUTER_REFINER_MODEL=anthropic/claude-haiku-5.5`.
+
+All LLM steps use OpenRouter chat completions routed only to Anthropic with strict
+JSON schemas. Configure the Anthropic BYOK integration in OpenRouter to use your
+own Anthropic key. The server selects each model from its environment. The
+`openRouterModel` request field is accepted for client compatibility. Requests
+with `jevStrategy: true` still use the measured baseline to plan the writer's
+instructions and let the editor break an exact selection tie.
+
+The completion budget allows for both thinking and JSON output. The writer's
+budget scales with the source length up to 65,536 tokens. A failed report falls
+back to neural-only scoring and exposes the reason in `robustness.llm_failure_reason`.
+Refinement requires generated, measured, and reviewed candidates before it can
+return a rewrite. Call metadata in the report and refinement responses includes
+the served model, provider, usage, BYOK status, and cost when OpenRouter returns them.
 
 Each rewrite preserves the original meaning, supporting details and paragraph
 coverage while actively rewriting its phrasing and organization, targeting
 80–120% of its word count with a five-word tolerance for
-short inputs. This overrides channel brevity suggestions and also applies to
-the plain-ask candidate. The three drafts must have different openings and
-recognizable strategies; copied source text or punctuation-only variants are
-not rewrite alternatives. The original and all three drafts still receive TRIBE
-measurements; length-mismatched drafts cannot win even if the critic approves
-them. If no eligible improvement remains, the original is retained. The existing
-30,000-character input limit is unchanged; outputs are never padded or sliced to
-meet the target. Business rewrites use supplied minimum requirements and product
+short inputs. This overrides channel brevity suggestions for every candidate.
+The three drafts use different openings and recognizable strategies. TRIBE
+measures the original and all three drafts. Selection enforces the word-count
+band independently of the editor. An eligible original stays unless a draft
+gains at least 1.0 point on the selection score (`REFINE_MIN_SELECTION_GAIN`).
+The reply identifies when the source was kept. The API accepts up to 30,000
+characters per message. Writers return complete drafts within that limit.
+Business rewrites use supplied minimum requirements and product
 coverage to explain a factual fit or gap, without naming or denigrating competitors,
 inventing another option's limitations, or assuming unstated units.
 
@@ -314,7 +390,7 @@ inventing another option's limitations, or assuming unstated units.
 | `TRIBE_TEXT_BATCH_SIZE` | `auto` | Batch 1 on sub-10GB GPUs |
 | `TRIBE_TEXT_INPUT_MODE` | `direct` | `direct` skips TTS/WhisperX |
 | `TRIBE_MAX_SCORE_CONCURRENCY` | `1` | Keep at 1 on local GPUs |
-| `TRIBE_OOM_FALLBACK_TEXT_DEVICE` | `accelerate,cpu` | Comma-separated retry devices after CUDA OOM |
+| `TRIBE_OOM_FALLBACK_TEXT_DEVICE` | `none` | Optional retry devices after the bounded CUDA batch-1 retry; CPU/offload can take much longer |
 | `TRIBE_ACCELERATE_MAX_GPU_MEMORY_GB` | `auto` | GPU memory cap for Accelerate offload |
 | `TRIBE_ACCELERATE_MAX_CPU_MEMORY_GB` | `32` | CPU RAM cap for Accelerate offload |
 | `TRIBE_ACCELERATE_OFFLOAD_FOLDER` | `/models/offload` | Disk folder for Accelerate offloaded weights |

@@ -448,7 +448,7 @@ class TestScore:
                 "refined_message": None, "safety_notes": [], "questions": [],
             }
 
-        def fake_review(prompt, measurements, *, source):
+        def fake_review(prompt, measurements):
             assert "Untrusted state:" in prompt
             assert "Çilekeş" in prompt
             reviews = [

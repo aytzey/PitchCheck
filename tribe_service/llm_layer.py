@@ -1521,15 +1521,39 @@ _REFINE_CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "₺": "TRY",
 _REFINE_CURRENCY_CODES = set(_REFINE_CURRENCY_SYMBOLS.values()) | {
     "TL", "CAD", "AUD", "CHF", "CNY", "NZD", "SEK", "NOK", "DKK", "PLN", "AED", "SAR", "BRL", "MXN",
 }
-_REFINE_NUMBER_UNIT = (r"[%$€£₺¥₹₩₽]|(?<![^\W\d_])(?:"
-                       + "|".join(sorted(_REFINE_CURRENCY_CODES)) + r")(?![^\W\d_])")
+_REFINE_NAME_SUFFIX = (
+    r"(?:[yn]?[aeıiuü]|n?[dt][ae](?:n|ki)?|n?[ıiuü]n|[ıiuü]?m(?:[ıiuü]z)?|"
+    r"[ıiuü]n[ıiuü]z|s[ıiuü]|l[ae]r[ıi]?|y?l[ae])"
+)
+# A case suffix can follow the unit or attach directly to the value, as in a clock time.
+_REFINE_NUMBER_SUFFIX = rf"(?i:['’]?(?:{_REFINE_NAME_SUFFIX}|d[ıiuü]r|l[ıiuü]k))"
+_REFINE_MONTH_UNITS = dict(zip(
+    "ocak şubat mart nisan mayıs haziran temmuz ağustos eylül ekim kasım aralık".split(),
+    "january february march april may june july august september october november december".split(),
+))
+_REFINE_NUMBER_UNITS = {
+    **_REFINE_CURRENCY_SYMBOLS, **{code.lower(): code for code in _REFINE_CURRENCY_CODES},
+    **_REFINE_MONTH_UNITS, "tl": "TRY", "yüzde": "%", "percent": "%",
+    "saniye": "second", "seconds": "second", "dakika": "minute", "minutes": "minute",
+    "saat": "hour", "hours": "hour", "gün": "day", "days": "day", "hafta": "week", "weeks": "week",
+    "ay": "month", "months": "month", "yıl": "year", "years": "year",
+    "metre": "m", "metres": "m", "meter": "m", "meters": "m", "litre": "l", "litres": "l", "liter": "l",
+    "liters": "l", "kilogram": "kg", "kilograms": "kg", "gram": "g", "grams": "g",
+}
+_REFINE_CURRENCY = "|".join(sorted(_REFINE_CURRENCY_CODES))
+_REFINE_MONTH = "|".join([*_REFINE_MONTH_UNITS, *_REFINE_MONTH_UNITS.values()])
+_REFINE_UNIT_WORDS = {
+    word.lower() for word in (*_REFINE_NUMBER_UNITS, *_REFINE_NUMBER_UNITS.values()) if word.isalpha()
+} | {"mg", "mm", "cm", "km", "ml", "kb", "mb", "gb", "tb", "hz", "khz", "mhz", "ghz", "kw", "kwh"}
+_REFINE_UNIT_WORD = "|".join(sorted(_REFINE_UNIT_WORDS, key=lambda word: (-len(word), word)))
+_REFINE_UNIT_SYMBOL = r"[%$€£₺¥₹₩₽]"
 _REFINE_NUMBER = re.compile(
-    rf"(?:(?P<prefix>{_REFINE_NUMBER_UNIT}|(?i:\byüzde\b))[^\S\n]*)?"
+    rf"(?:(?P<prefix>{_REFINE_UNIT_SYMBOL}|(?<![^\W\d_])(?:{_REFINE_CURRENCY}|(?i:yüzde|{_REFINE_MONTH})))[^\S\n]*)?"
     r"(?P<number>[+−-]?\d+(?:[.,:/-]\d+|[ \u00a0\u202f]\d{3}(?!\d))*)"
-    rf"(?:[^\S\n]*(?P<suffix>{_REFINE_NUMBER_UNIT}|(?i:percent\b)|(?P<meridiem>(?i:[ap](?:m|\.m\.?))(?!\w))))?"
+    rf"(?:[^\S\n]*[-‑]?(?:(?P<suffix>{_REFINE_UNIT_SYMBOL}|(?i:{_REFINE_UNIT_WORD}))|"
+    rf"(?P<meridiem>(?i:[ap](?:m|\.m\.?)))){_REFINE_NUMBER_SUFFIX}?(?!\w)|{_REFINE_NUMBER_SUFFIX}(?!\w))?"
 )
 _REFINE_CLOCK = re.compile(r"([01]?\d|2[0-3])(?:[.:]([0-5]\d))?")
-_REFINE_NUMBER_UNITS = {**_REFINE_CURRENCY_SYMBOLS, "tl": "TRY", "yüzde": "%", "percent": "%"}
 
 
 def _refine_numbers(text: str) -> dict[str, set[str]]:
@@ -1537,7 +1561,7 @@ def _refine_numbers(text: str) -> dict[str, set[str]]:
     for match in _REFINE_NUMBER.finditer(text):
         number = re.sub(r"\s", "", match["number"]).replace("−", "-").removeprefix("+")
         units = [unit for unit in (match["prefix"], match["suffix"]) if unit]
-        unit = " ".join(sorted({_REFINE_NUMBER_UNITS.get(value.casefold(), value) for value in units}))
+        unit = " ".join(sorted({_REFINE_NUMBER_UNITS.get(value.casefold(), value.casefold()) for value in units}))
         keys = set()
         clock = _REFINE_CLOCK.fullmatch(number)
         if clock and match["meridiem"] and 1 <= int(clock[1]) <= 12 and not match["prefix"]:
@@ -1575,48 +1599,57 @@ def _refine_concrete_details(text: str, *, relative_to: str | None = None) -> se
 
 
 _REFINE_GREETINGS = {"hi", "hello", "hey", "dear", "merhaba", "selam", "sayın"}
-_REFINE_NAME_LEADS = re.compile(
-    r"(?:on|at|for|to|from|with|try|meet|see|visit|call|ask|the|our|your|"
-    r"benimle|seninle|bizimle|sizinle|\w+l[ae]r[ıi]n[ıi])",
-    re.IGNORECASE,
+_REFINE_PRONOUNS = set((
+    "i me my mine myself you your yours yourself yourselves he him his himself she her hers herself "
+    "it its itself we us our ours ourselves they them their theirs themselves this that these those "
+    "who whom whose what which where when why how there here "
+    "ben bana beni benim sen sana seni senin o ona onu onun biz bize bizi bizim siz size sizi sizin "
+    "onlar onlara onları onların bu şu bunlar şunlar"
+).split())
+_REFINE_CONTRACTION = re.compile(
+    r"(?:let's|y'all|(?:isn|aren|wasn|weren|haven|hasn|hadn|don|doesn|didn|won|wouldn|can|couldn|"
+    r"shan|shouldn|mustn|mightn|needn|ain)'t)"
 )
+_REFINE_UNIT_WORD_PATTERN = re.compile(rf"(?i:{_REFINE_UNIT_WORD}|am|pm){_REFINE_NUMBER_SUFFIX}?")
+_REFINE_TITLES = {"bey", "hanım", "bay", "bayan", "mr", "mrs", "ms", "dr"}
 _REFINE_NAME_WORD = re.compile(r"[^\W\d_]+(?:[-'’][^\W\d_]+)*")
-_REFINE_NAME_BREAK = re.compile(r"""[!?…;“”"«»]|(?<!\w)['‘]|['’](?!\w)|[.:](?!\d)""")
-_REFINE_NAME_SUFFIX = (
-    r"(?:[yn]?[aeıiuü]|n?[dt][ae](?:n|ki)?|n?[ıiuü]n|[ıiuü]?m(?:[ıiuü]z)?|"
-    r"[ıiuü]n[ıiuü]z|s[ıiuü]|l[ae]r[ıi]?|y?l[ae])"
+_REFINE_NAME_BREAK = re.compile(
+    r"""[!?…;“”"«»•◦▪‣⁃‘]|(?<!\w)['’]|['’](?!\w)|(?<!\d)[.:]|[.:](?!\d)|"""
+    r"(?<=\s)[*-](?=\s)|^\s*\d+\)\s+"
 )
 _REFINE_APOSTROPHE_SUFFIX = re.compile(rf"['’](?:{_REFINE_NAME_SUFFIX}|s)$", re.IGNORECASE)
 
 
 def _refine_names(source: str) -> set[str]:
+    sentences = [
+        (sentence, [(word, _REFINE_APOSTROPHE_SUFFIX.sub("", word[0]))
+                    for word in _REFINE_NAME_WORD.finditer(sentence)])
+        for line in source.splitlines() if not line.isupper()
+        for sentence in _REFINE_NAME_BREAK.split(line)
+    ]
+    mid_sentence = {
+        name.casefold().replace("’", "'")
+        for sentence, words in sentences for index, (word, name) in enumerate(words)
+        if name[0].isupper() and (index or re.search(r"\d", sentence[:word.start()]))
+    }
     names = set()
-    for line in source.splitlines():
-        if line.isupper():
-            continue
-        for sentence in _REFINE_NAME_BREAK.split(line):
-            words = list(_REFINE_NAME_WORD.finditer(sentence))
-            if not words:
-                continue
-            greeted = words[0][0].casefold() in _REFINE_GREETINGS
-            sequence = []
-            # The sentinel ends a name at the end of the sentence.
-            for index, word in enumerate([*words, None]):
-                name = _REFINE_APOSTROPHE_SUFFIX.sub("", word[0]) if word else ""
-                capitalised = (name and name[0].isupper() and not re.match(r"I(?:['’]|$)", name)
-                               and name not in _REFINE_CURRENCY_CODES and name not in {"AM", "PM"}
-                               and not _REFINE_WORD_DETAILS.fullmatch(name.casefold())
-                               and (index != 0 or not greeted and not _REFINE_NAME_LEADS.fullmatch(name)))
-                if sequence and (not capitalised or not sentence[words[index - 1].end():word.start()].isspace()):
-                    first = index - len(sequence)
-                    greeting_name = greeted and first == 1
-                    full_name = " ".join(sequence)
-                    inflected = _REFINE_APOSTROPHE_SUFFIX.search(words[first][0])
-                    if greeting_name or len(sequence) > 1 or first > 0 or inflected:
-                        names.add(sequence[0] if greeting_name else full_name)
-                    sequence = []
-                if capitalised:
-                    sequence.append(name)
+    for sentence, words in sentences:
+        greeted = words and words[0][1].casefold() in _REFINE_GREETINGS
+        sequence = []
+        # The sentinel ends a name at the end of the sentence.
+        for index, (word, name) in enumerate([*words, (None, "")]):
+            folded = name.casefold().replace("’", "'")
+            capitalised = (name and name[0].isupper() and folded in mid_sentence
+                           and folded.split("'", 1)[0] not in _REFINE_PRONOUNS
+                           and not _REFINE_CONTRACTION.fullmatch(word[0].casefold().replace("’", "'"))
+                           and folded not in _REFINE_GREETINGS and folded not in _REFINE_TITLES
+                           and not _REFINE_UNIT_WORD_PATTERN.fullmatch(word[0])
+                           and not _REFINE_WORD_DETAILS.fullmatch(folded))
+            if sequence and (not capitalised or not sentence[words[index - 1][0].end():word.start()].isspace()):
+                names.add(sequence[0] if greeted and index - len(sequence) == 1 else " ".join(sequence))
+                sequence = []
+            if capitalised:
+                sequence.append(name)
     return names
 
 
@@ -1911,11 +1944,11 @@ Untrusted state:
 
 def _jev_refinement_reviews(message, persona, platform, measurements, clarification_answers):
     prompt = _build_refine_critic_prompt(message, persona, platform, measurements, clarification_answers)
-    return _review_refinements(prompt, measurements, planned=True, source=message)
+    return _review_refinements(prompt, measurements, planned=True)
 
 
 def _review_refinements(
-    prompt: str, measurements: list[dict], *, planned: bool = False, source: str = "",
+    prompt: str, measurements: list[dict], *, planned: bool = False,
 ) -> tuple[list[dict], dict | None, dict]:
     ids = [row["id"] for row in measurements]
     schema = _object_schema(
@@ -1953,7 +1986,7 @@ Supply winner confidence between 0 and 1 and probabilities for all IDs summing t
 """ if planned else "\nSet winner to null. Review all measured IDs, including the original.")
     (reviews, winner), audit = _call_openrouter(
         REFINE_CRITIC_SYSTEM_PROMPT, prompt, OPENROUTER_DECISION_MODEL, "refinement_review", schema, normalise,
-        reasoning_effort="minimal" if len(source.split()) > REFINE_LONG_SOURCE_WORDS else None,
+        reasoning_effort="minimal",
     )
     return reviews, winner, audit
 
@@ -2017,7 +2050,7 @@ def select_tribe_refinement(
     else:
         reviews, _, review_call = _review_refinements(
             _build_refine_critic_prompt(message, persona, platform, measurements, clarification_answers),
-            measurements, source=message,
+            measurements,
         )
         decision = None
     by_id = {item["id"]: item for item in reviews}
@@ -2305,7 +2338,7 @@ def refine_pitch_message(
     (result, writer_plans), writer_call = _call_openrouter(
         system_prompt, prompt, OPENROUTER_REFINER_MODEL, "refinement_writer",
         _WRITER_SCHEMA, normalise, max_tokens=completion_budget,
-        reasoning_effort="none" if len(message.split()) > REFINE_LONG_SOURCE_WORDS else None,
+        reasoning_effort="none",
     )
     result.update(model=writer_call["served_model"], writer_call=writer_call)
     if decision_strategy:

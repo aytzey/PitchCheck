@@ -341,7 +341,7 @@ for scores up to 250 words and refines up to 450 words.
 | `OPENROUTER_MODEL` | `anthropic/claude-haiku-5.5` | Interprets the neural report |
 | `OPENROUTER_REFINER_MODEL` | `anthropic/claude-haiku-5.5` | Writes the three rewrite drafts |
 | `OPENROUTER_DECISION_MODEL` | `anthropic/claude-haiku-5.5` | Plans refinements and reviews measured candidates |
-| `OPENROUTER_REASONING_EFFORT` | — | Optional override. For sources over 250 words, the writer requests `none` and the editor requests `minimal`. Other calls use the provider default. |
+| `OPENROUTER_REASONING_EFFORT` | — | Optional override. The writer requests `none` and the editor requests `minimal` at every source length. Other calls use the provider default. |
 | `OPENROUTER_MAX_RETRIES` | `2` | Retry limit for transient OpenRouter failures. Invalid output gets one retry. |
 | `PITCHCHECK_SEMANTIC_BLEND_WEIGHT` | `0.55` | Base share of the final score carried by the band-clamped context-fit read; grows automatically as TRIBE prediction quality drops (0 = neural-only) |
 | `OPENROUTER_TIMEOUT_SECONDS` | `60` | Timeout per OpenRouter attempt, within a 175-second step budget |

@@ -51,8 +51,11 @@ def unpack(response, *, error=None):
     assert response.headers["content-type"] == "application/json"
     assert "Mcp-Session-Id" not in response.headers
     result = response.json()["result"]
-    data = result["structuredContent"]
-    assert data == json.loads(result["content"][0]["text"])
+    data = json.loads(result["content"][0]["text"])
+    if "system_prompt" in data:
+        assert "structuredContent" not in result
+    else:
+        assert data == result["structuredContent"]
     assert "model prediction" in data["caveat"]
     assert "models" in data
     if error:
@@ -261,6 +264,34 @@ def test_failed_job_logs_reason_and_keeps_private_input_out_of_errors(client, mo
     assert SOURCE not in caplog.text and SOURCE not in failed["detail"]
 
 
+def test_internal_error_logs_only_the_exception_class(client, monkeypatch, caplog):
+    def fail(*args, **kwargs):
+        raise ValueError(SOURCE)
+
+    monkeypatch.setattr(llm_layer, "_call_openrouter", fail)
+    failed = call(client, "pitch_brief", INPUT, error="internal_error")
+    assert f"job={failed['job_id']} reason=internal_error error=ValueError" in caplog.text
+    assert SOURCE not in caplog.text and SOURCE not in failed["detail"]
+
+
+def test_score_keeps_complete_report_text_and_facets(client, monkeypatch):
+    sentence = "The reason the reader might consider the offer is specific to this pitch. " * 7
+    move = dict.fromkeys(("title", "do", "because", "principle"), sentence)
+    facets = {"cta_ease": {"score": 58, "note": sentence}}
+    original = {"persuasion_score": 51, "verdict": sentence, "narrative": sentence, "strengths": [sentence],
+                "risks": [sentence], "top_moves": [move], "breakdown": [{"key": "clarity", "score": 61}],
+                "context_fit": facets, "fmri_output": {"temporal_trace": [1], "top_voxel_values": [1]}}
+
+    async def score(*args):
+        return original
+
+    monkeypatch.setattr(service.mcp_jobs, "score", score)
+    report = call(client, "pitch_score", INPUT)["report"]
+    assert report == {**{key: original[key] for key in
+                         ("persuasion_score", "verdict", "narrative", "strengths", "risks", "top_moves", "context_fit")},
+                      "breakdown": {"clarity": 61}, "platform": "general"}
+
+
 @pytest.mark.parametrize("use_request_deadline", [False, True])
 def test_wait_budget_does_not_cancel_job(client, monkeypatch, use_request_deadline):
     release = threading.Event()
@@ -390,10 +421,29 @@ def test_raw_brief_matches_writer_and_measure_reuses_plan(client, pipeline):
     _, system, user = next(step for step in steps if step[0] == "refinement_writer")
     assert (brief["system_prompt"], brief["user_prompt"]) == (system, user)
     assert "No clarification questions" in user
+    assert json.dumps(brief).count(SOURCE) == 1
+    polled = client.post("/mcp", json=payload("pitch_job", {"job_id": brief["job_id"]}))
+    assert polled.text.count(SOURCE) == 1
+    assert unpack(polled) == brief
     assert refined["refined_message"] == DRAFTS[0]
+    assert [row["message"] for row in refined["candidates"]] == DRAFTS
+    assert refined["candidates"][2]["validators"] == rejected["validators"]
     assert refined["selection"] == raw["selection"]
     assert refined["models"]["writer"] == MODEL
     assert len(json.dumps(refined).encode()) < 6000
+
+
+def test_rewrite_preserves_full_editor_issue(client, monkeypatch):
+    issue = "The draft needs a more direct opener. " * 6 + "The offer and next step are clear."
+    original = llm_layer._jev_refinement_reviews
+
+    def review(*args):
+        evaluations, decision, call_audit = original(*args)
+        next(row for row in evaluations if row["id"] == "c1")["issues"] = [issue]
+        return evaluations, decision, call_audit
+
+    monkeypatch.setattr(llm_layer, "_jev_refinement_reviews", review)
+    assert call(client, "pitch_refine", INPUT)["candidates"][0]["issues"] == [issue]
 
 
 @pytest.mark.parametrize("brief_id", [None, "unknown", "expired", "other-owner", "different-input"])

@@ -275,7 +275,7 @@ class GpuArbiter:
             return reading, self._reserved_gb()
         return reading, 0.0
 
-    async def _refresh(self) -> int:
+    async def _refresh(self, *, after_model_change: bool = False) -> int:
         async def probe() -> int:
             epoch = self._epoch
             self._latest, self._own = await asyncio.to_thread(self._read)
@@ -285,6 +285,10 @@ class GpuArbiter:
                 self._reader_warned = True
             return epoch
 
+        if after_model_change:
+            self._epoch += 1
+            if self._probe is not None and not self._probe.done():
+                await asyncio.shield(self._probe)
         if self._probe is None or self._probe.done():
             self._probe = self._spawn(probe())
         return await asyncio.shield(self._probe)
@@ -367,10 +371,14 @@ class GpuArbiter:
         await self._acquire(priority, words, queue_timeout, loading, on_blocked)
 
         async def worker() -> T:
+            was_loaded = self._is_loaded()
             try:
                 if on_start is not None:
                     on_start()
-                return await run_in_threadpool(function, *args, **kwargs)
+                result = await run_in_threadpool(function, *args, **kwargs)
+                if loading or was_loaded != self._is_loaded():
+                    await self._refresh(after_model_change=True)
+                return result
             except GpuOutOfMemoryError as exc:
                 self.record_reason(exc.reason)
                 raise
@@ -399,6 +407,7 @@ class GpuArbiter:
             async def worker() -> None:
                 try:
                     await run_in_threadpool(self._unload_model)
+                    await self._refresh(after_model_change=True)
                 finally:
                     self._unload_task = None
                     self._set_phase(None)

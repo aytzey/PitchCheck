@@ -100,6 +100,36 @@ def test_own_reservation_counts_only_when_loaded(runtime):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("explicit_load", [False, True])
+def test_health_refreshes_after_load_and_unload_without_a_monitor(explicit_load):
+    loaded = False
+
+    def reading():
+        return gpu.GpuReading(10, 6, 16, 0) if loaded else gpu.GpuReading(1, 15, 16, 0)
+
+    def load():
+        nonlocal loaded
+        loaded = True
+
+    def unload():
+        nonlocal loaded
+        loaded = False
+
+    arbiter = gpu.GpuArbiter(reader=reading, is_loaded=lambda: loaded,
+                             reserved_gb=lambda: 9, unload_model=unload)
+
+    async def run():
+        await arbiter.run(load, priority="interactive", words=20, loading=explicit_load)
+        assert arbiter.status()["free_gb"] == 6
+        assert arbiter.status()["foreign_used_gb"] == 1
+        await arbiter.unload("requested")
+        assert arbiter.status()["free_gb"] == 15
+        assert arbiter.status()["foreign_used_gb"] == 1
+        assert arbiter.status()["state"] == "idle"
+
+    asyncio.run(run())
+
+
 def test_interactive_rechecks_memory_before_a_short_queue_deadline(runtime, monkeypatch):
     state, arbiter = runtime
     monkeypatch.setattr(gpu, "TRIBE_GPU_POLL_SECONDS", 5)

@@ -2,7 +2,7 @@
 
 **Operational Concept Description (OCD)**, MIL-STD-498
 
-Belge sürümü: 0.2, 10 Aralık 2026 (sahibin aynı günkü kararları işlendi: uygulamaya geçilir, varsayılan model Haiku 5.5, ajanın kendi yazdığı metin için ham araçlar eklenir)
+Belge sürümü: 0.3, 10 Aralık 2026 (uygulandı ve canlıya alındı; ölçülen değerler ve kapanan sorular işlendi. Dağıtım kaydı: `server-runtime-audit.md`, son bölüm)
 
 Anlattığı sistem: PitchServer `tribe` servisi; canlı imaj `sha256:37794f50…` (kaynak `118a792` + 2 Kasım 2026 canlı yaması)
 
@@ -192,7 +192,7 @@ c. **Dış arayüzler.** MCP ucu Streamable HTTP ile konuşur, oturum tutmaz, su
 
 Araç yanıtı kısadır; voksel dizileri ve zaman izi gönderilmez. Uyarı satırı her yanıtta bulunur: sonuç model tahminidir.
 
-d. **Yetenekler.** Eklenen: ajan erişimi, sıra, öncelik, bırakma, neden kodları. Değişen: dil modeli adımlarının tamamı Claude'dadır. Varsayılan model `anthropic/claude-haiku-5.5`; sahip 10 Aralık'ta Opus'u pahalı buldu, Opus yalnız D-11 bir adımda zorunlu kılarsa o adıma konur. İstemcinin gönderdiği model adı yok sayılır; yanıt gerçekten kullanılan modeli söyler. Jev karar ucu kullanılmaz; plan ve editör kararları aynı şemayla Claude'dan istenir.
+d. **Yetenekler.** Eklenen: ajan erişimi, sıra, öncelik, bırakma, neden kodları. Değişen: dil modeli adımlarının tamamı Claude'dadır. Kod varsayılanı her adımda `anthropic/claude-haiku-5.5`; sahip 10 Aralık'ta Opus'u pahalı buldu. D-11'in kör karşılaştırmaları yazım adımında Haiku'yu yetersiz bulduğu için canlıda yalnız o adım `anthropic/claude-sonnet-5.5` üzerindedir (Opus'un yarı fiyatı). İstemcinin gönderdiği model adı yok sayılır; yanıt gerçekten kullanılan modeli söyler. Jev karar ucu kullanılmaz; plan ve editör kararları aynı şemayla Claude'dan istenir.
 
 e. **Akış (ajan yolu).** Araç çağrısı → iş deposuna kayıt → hakem: uygulama işi var mı, GPU boş mu → model yüklenir → metinler tek tek ölçülür, her metinden sonra hakem yeniden bakar → dil modeli adımları (GPU tutulmaz) → sonuç iş deposuna yazılır → sıra boşsa model boşaltılır. Çağıran bu sırada en çok 45 saniye bekler, sonra `pitch_job` ile sorar.
 
@@ -258,7 +258,7 @@ Yoktur; sistem tek kişiliktir.
 - Model boşaltılmışken de 260 MiB GPU belleği süreçte kalır (D-16 yapılmadıkça).
 - Ajan işi her seferinde modeli yeniden yükler: iş başına 4–5 saniye.
 - GPU çoğu zaman doluysa ajan işleri saatlerce bekler; sistem doğru çalışır ama işe yaramaz (T-1).
-- Haiku 5.5 bugünkü rapor modelinden ucuzdur (liste fiyatı milyon token başına 0,10 / 0,50 dolar; Gemini 3.8 Flash 0,825 / 4,125). Karşılığında yazım kalitesi riski vardır: 8 Ekim'deki iki örnekli denemede Haiku'nun iki taslağı aynı çıktı ve bir adaya verilmemiş bir zaman girdi. D-11 bunu sınar.
+- Haiku 5.5 önceki rapor modelinden ucuzdur (liste fiyatı milyon token başına 0,10 / 0,50 dolar; Gemini 3.8 Flash 0,825 / 4,125). Yazım adımı Sonnet 5.5'tedir (2 / 10 dolar); güçlendirme başına kaba bedel 2–3 senttir, tümü Haiku olsaydı yaklaşık 0,4 sent olurdu.
 - Haiku 5.5'te düşünme varsayılan olarak açıktır ve çıktı bütçesinden yer; bütçe buna göre geniş tutulur. Uygulama yolunda 100 saniye sınırına yaklaşma riski ölçülmeden bilinmez.
 - "Çok iyi sonuç" yalnız model değerlendirmesi ve sahibin kör okumasıyla sınanır; gerçek muhatapların tepkisi ölçülmez.
 
@@ -270,7 +270,7 @@ Yoktur; sistem tek kişiliktir.
 | MCP uygulaması | Elle, durumsuz | Resmî paket | 4.4. Protokol uyumu resmî istemciyle test edilir. |
 | Uzun iş | İş kimliği ve uzun bekleme | Tek uzun çağrı | Kenar 100 saniyede keser; ajan istemcilerinin araç zaman aşımı kısa. |
 | Bırakma | İş birliğiyle, metin sınırında | Alt süreci öldürmek | Az kod, sayısal yol değişmez. Ölçülen süre yetmezse D-15, sonra D-16. |
-| Model | Her adımda Haiku 5.5 | Opus 5.5 ya da Fable 5.2 | Sahibin kararı: bedel düşük kalmalı. Üst model isteyen ajan ham yolu kullanır ve metni kendi yazar (S-7). |
+| Model | Rapor, plan ve editör Haiku 5.5; yazım Sonnet 5.5 | Her adımda Haiku; yazımda Opus 5.5 | Sahibin kararı: bedel düşük kalmalı. Kör karşılaştırmada Sonnet'in yazımı Haiku'nunkine tercih edildi (taslak setleri 8–2, son metinler 5–2); Opus gerekmedi. Daha üst model isteyen ajan ham yolu kullanır ve metni kendi yazar (S-7). |
 | Yapılandırılmış çıktı | JSON şeması | Serbest JSON ve onarım | Bugünkü ayrıştırma ve yeniden deneme zinciri Claude yolunda gereksizleşir. |
 
 ## 9. Notlar
@@ -288,6 +288,8 @@ Yoktur; sistem tek kişiliktir.
 ## Ek A. İş paketi ve sıra
 
 7.3'te anılan iş paketidir. Sıra bağımlılığa göredir. Her kalemde ajan, yazılan yerde durup sorar.
+
+**Durum (10 Aralık 2026):** ITR-0, ITR-1 ve ITR-2 tamamlandı ve canlıda; sahip aynı gün dağıtımlar için baştan onay verdi. ITR-3 açılmadı: yüklü beklerken ölçülen bırakma süresi 2,9 saniyedir. Sonuçlar ve sürüm kayıtları `server-runtime-audit.md` belgesinin son bölümündedir.
 
 ### En riskli varsayım ve testi (T-1)
 
@@ -349,11 +351,11 @@ Mobil ve masaüstü arayüz değişikliği; TRIBE modelinin ya da kodlayıcını
 | No | Paragraf | Eksik olan | Öneri | Kim karar verir |
 |---|---|---|---|---|
 | TBD-1 | 1.1 | Kapandı (10 Aralık): kod PitchCheck deposunda, aynı serviste; iş dalı GitHub'a itilir. | | |
-| TBD-2 | 4.2 D-07 | Bırakma süresi eşiği. | Yüklü beklerken 10 sn; çalışırken bir metnin ölçüm süresi. | Sahip, A2.5 ölçümünden sonra |
-| TBD-3 | 5.2 | İş başlatmak için gereken boş bellek ve başkalarına bırakılan pay. | 400 kelimeye kadar 8 GiB, üstü 11 GiB; A2.2 ile kesinleşir. | Sahip |
-| TBD-4 | 6, S-2 | Ajan işinin en uzun bekleme süresi. | 30 dakika. | Sahip |
+| TBD-2 | 4.2 D-07 | Kapandı: yüklü beklerken ölçülen bırakma süresi 2,9 sn (eşik 10 sn). Çalışan ajan işinin metin sınırında bırakması canlıda ölçülmedi, birim testiyle sınandı. | | |
+| TBD-3 | 5.2 | 42–621 kelime ölçüldü (tepe rezerve 6,75–7,63 GiB); 8 / 11 GiB eşikleri yerinde kaldı. 1.000 kelime ölçülemedi: iş koşarken sunucuya erişim kesildi (`server-runtime-audit.md`). Uzun metin için üst sınır ve bellek davranışı açık. | Neden anlaşılana kadar uzun metinli iş çalıştırılmaz. | Sahip |
+| TBD-4 | 6, S-2 | Kapandı: 30 dakika uygulandı (`TRIBE_BACKGROUND_MAX_WAIT_SECONDS=1800`). | | |
 | TBD-5 | 5.3d | Kapandı (10 Aralık): Haiku 5.5; Opus yalnız zorunlu kalınan adımda. | | |
-| TBD-6 | 5.3g | Anthropic anahtarı hata verirse OpenRouter kredisine düşülsün mü? | Evet (varsayılan ayar); hesapta kredi yoksa fark etmez. | Sahip |
-| TBD-7 | 5.2 | Çalışan uygulama işi de başka süreç gelince yarıda kesilsin mi? | Hayır. | Sahip |
-| TBD-8 | Ek A, A1.3 | Kalite eşikleri. | Seçilen metinlerde desteksiz olgu 0/12; üç aday birbirinden ve kaynaktan farklıdır; kör okumada Haiku'nun yazımı 12 vakanın en az 8'inde Opus'unkine eşit ya da üstün bulunur (tutmazsa yazım adımı Opus'a çıkar); aynı girdinin üç tekrarında rapor puanı farkı en çok 5; 250 kelimeye kadar uygulama isteği 90 saniyenin altında. | Sahip |
+| TBD-6 | 5.3g | Hesap ayarına dokunulmadı; OpenRouter'ın varsayılanı geçerli (anahtar hata verirse krediye düşer). | Sahip isterse panelden kapatır. | Sahip |
+| TBD-7 | 5.2 | Kapandı: çalışan uygulama işi kesilmez. | | |
+| TBD-8 | Ek A, A1.3 | Kapandı: son yapılandırmada on iki vakanın tamamı olgu, ayrışma, tutarlılık (fark 0–1 puan) ve süre eşiklerini geçti. Kör karşılaştırma eşiğini Haiku tutmadı; yazım adımı Sonnet 5.5'e alındı (Opus yerine, yarı fiyatına). | | |
 | TBD-9 | 3.5 | Kapandı (10 Aralık): itilir. | | |

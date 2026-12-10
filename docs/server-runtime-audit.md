@@ -369,3 +369,86 @@ Canlı HTTPS kontrolünde health `200`, mevcut hesapla giriş/çıkış `200`, k
 Hemen önce/sonra ve son HTTPS kabulünden sonra diğer **404 konteynerin** kimliği, başlangıç zamanı, restart ve çalışma/sağlık durumu değişmedi; sayı durmuş konteynerleri de içerir. PitchServer sağlıklı, restart sayısı 0; son kontrolde aktif GPU işi 0 ve model boşaltılmıştı. Kullanıcı uygulamadan denemek istediğinden yeni gerçek GPU çıkarımı veya ücretli sağlayıcı/metin denemesi yapılmadı. Bu yayın doğrulaması, yeni sürümün uzun metin gecikmesi veya gerçek ikna başarısının ölçümü değildir. Model yüklenmediği için health içindeki gözlenen kodlayıcı kimliği `null` kalır; yapılandırılan kimlik ortamdan ayrıca doğrulandı.
 
 Kanıt dizini `/home/dkmserver/Desktop/Machinity/aytug/pitchserver/audit-evaluation-7daf83b/`: `deployment.json`, `service-verification.json`, `public-acceptance.json`, `final-verification.json`. Kaynak ve imaj test kayıtları `releases/evaluation-7daf83b/` altındadır. Önceki imaja dönüş **`audit-evaluation-7daf83b/rollback/rollback.sh`** ile yalnız `tribe` üzerinde yapılır; geri dönüş dosyası ve shell sözdizimi doğrulandı, geri dönüş çalıştırılmadı. Kimlik bilgileri kanıt raporlarına eklenmedi.
+
+## Ajan erişimi (MCP), GPU hakemi ve Claude geçişi — 10 Aralık 2026
+
+Plan ve gerekçe `OCD-ikna-motoru-ajan-erisimi.md` belgesindedir. Başlangıç durumu: son 30 günde gelen sekiz çözümleme isteğinin tamamı başarısızdı (20 Kasım; GPU başka süreçlerdeyken servis 500 döndürüyordu) ve canlıdaki `engine.py` depodan bir yama ilerideydi. Kodu ve testleri görev tanımlarıyla Codex `gpt-6.2-sol` (xhigh) yazdı; ana oturum diff'leri okudu, testleri yeniden koştu, birleştirdi ve dağıttı.
+
+### Ne değişti
+
+- **Dil modeli.** Rapor, plan, yazım ve editör adımlarının tamamı OpenRouter üzerinden yalnız Anthropic'e gider; istekler sahibin kendi Anthropic anahtarıyla karşılanır (`is_byok=true`, OpenRouter bedeli 0). Jev karar ucu, GLM ve Gemini kalktı. Çıktı JSON şemasıyla istenir, sıcaklık gönderilmez, istemcinin gönderdiği model adı yok sayılır. Kod varsayılanı her adımda `anthropic/claude-haiku-5.5`; canlıda yazım adımı `anthropic/claude-sonnet-5.5` (`OPENROUTER_REFINER_MODEL`).
+- **GPU hakemi** (`gpu_arbiter.py`). Tek GPU işi; uygulama istekleri ajan işlerinin önündedir. İş, cihazda yeterli boş bellek yoksa başlamaz (400 kelimeye kadar 8 GiB, üstü 11 GiB): uygulama isteği 5 saniye bekleyip `503` + `gpu_busy` alır, ajan işi 30 dakikaya kadar bekler. Model yüklü beklerken başka süreç GPU'yu kullanmaya başlarsa boşaltılır; ajan işi bitince hemen boşaltılır. `/health` içinde `gpu` bloğu (boş bellek, başkalarının kullanımı, durum, kuyruk, son neden, son yedi günün saatlik boşluk oranı) vardır. Tahmin önbelleği model boşaltılınca silinmez. Compose'a `cpu_shares: 128` ve `oom_score_adj: 500` eklendi.
+- **MCP ucu** (`mcp.py`). `POST /mcp`, durumsuz; ajan belirteciyle (`Authorization: Bearer pk_…`, dosyada yalnız SHA-256 özeti) çalışır. Beş araç: `pitch_score`, `pitch_refine`, `pitch_brief` ve `pitch_measure` (ajan metni kendi yazar, sunucu ölçer ve denetler), `pitch_job`. Her çağrı en geç 50 saniyede sonuç ya da iş kimliğiyle döner; işler bellekte tutulur.
+- **Denetim ve seçim.** Düşen ad, sayı, tarih ve saat kesin denetimle yakalanır (`retained_details`). Uzunluk kabul bandının alt sınırı aynı kaldı, üst sınırı `kelime + max(15, %30)` oldu. Uygun kaynak, bir aday en az 1,0 seçim puanı kazanmadıkça korunur. Editör yalnız maddi kusur için eler. Rapor mesajın dilinde yazılır. Her başarısızlık neden koduyla döner (`gpu_busy`, `gpu_oom`, `llm_unavailable`, `llm_refused`, `llm_invalid_output`, `timeout`, `validation_rejected`).
+- **Değerlendirme.** `tests/eval/cases.json` (on iki sentetik vaka) ve `scripts/eval-pipeline.py` (canlı koşu, sabit eşikler, yazım karşılaştırması, kör hakem sayfası).
+
+### Dağıtımlar
+
+Hepsi 10 Aralık 2026'da, yalnız `tribe` servisine, önceki sürümlerle aynı yalıtılmış yordamla yapıldı: kaynak arşivi ve SHA-256 dökümü, ağsız imaj kurulumu, imaj içinde tam test koşusu (ağsız, GPU'suz), GPU'suz yalıtılmış açılış denemesi, önce/sonra konteyner karşılaştırması, geri dönüş betiği. Her dağıtımda öbür **715 konteynerin** kimliği, başlangıcı, yeniden başlama sayısı ve sağlık durumu değişmedi.
+
+| Sürüm dizini | Kaynak | İmaj | İmaj içi test | İçerik |
+|---|---|---|---:|---|
+| `agent-claude-957c262` | `957c262` | `sha256:ac8edc9c…` | 272 geçti | Claude geçişi, GPU hakemi, yeni anahtar, düşük öncelik ayarları |
+| `agent-mcp-f237aba` | `f237aba` | `sha256:2a3038db…` | 301 geçti, 2 atlandı | MCP ucu, ajan belirteçleri |
+| `agent-quality-892d872` | `892d872` | `sha256:b97e49d7…` | 346 geçti, 2 atlandı | Editör ölçütü, anlamlı kazanç kuralı, düşen ayrıntı denetimi |
+| `agent-final-6862685` | `6862685` | `sha256:53386163…` | 371 geçti, 2 atlandı | Denetimin yanlış retleri, düşünme süresi sınırı |
+| `agent-length-903bd5e` | `903bd5e` | `sha256:3e7f80d2…` | 379 geçti, 2 atlandı | Uzunluk üst sınırı (canlıdaki sürüm) |
+
+Atlanan iki test resmî MCP istemci paketini ister; imajda o paket yoktur, aynı akış bağımlılıksız bir testle de sınanır. Her sürümün geri dönüş betiği `audit-<sürüm dizini>/rollback/rollback.sh` yolundadır; `.env`, `runtime.env` ve `docker-compose.yml` dosyalarını geri koyup yalnız `tribe` servisini yeniler. Yazım modelinin Sonnet'e alınması ayrı bir ayar değişikliğidir (`audit-writer-sonnet-*`, `runtime.env.before` yedeğiyle). Bir ara aday (`ccfa1b9`) imaj içi testte durdu: yeni bir test depo düzeyindeki bir dosyayı okuyordu; canlıya çıkmadı, sunucudan silindi.
+
+### Canlı ölçümler
+
+| Ölçüm | Sonuç |
+|---|---:|
+| İlk canlı çözümleme (soğuk) / güçlendirme, kısa Türkçe metin | 24,9 / 38,5 sn |
+| MCP: `pitch_score` / `pitch_refine` / `pitch_brief` / `pitch_measure` | 20,3 / 40,9 / 4,5 / 17,5 sn |
+| MCP'de en uzun tek HTTP çağrısı | 40,9 sn |
+| Gerçek istemci: Claude Code ile `pitch_score`, Codex ile `pitch_refine` (uçtan uca) | 21,8 / 48,7 sn |
+| Model yüklü beklerken dışarıdan GPU yükü başlayınca boşaltma | 2,9 sn |
+| Son yapılandırma, on iki vaka: çözümleme medyan / en uzun | 17,6 / 24,0 sn |
+| Son yapılandırma, on iki vaka: güçlendirme medyan / en uzun (425 kelime) | 14,6 / 65,0 sn |
+| Son yapılandırma, adım medyanları: rapor / plan / yazım / editör | 15,5 / 3,6 / 4,5 / 3,5 sn |
+
+MCP denemesinde belirteçsiz istek 401, `GET /mcp` 405 döndü; iş bitince model boşaltıldı. Bırakma denemesinde dış yükü, kendi imajımızdan açılan geçici bir konteyner üretti; başka servise dokunulmadı. Çalışan bir ajan işinin iki metin arasında bırakması canlıda ölçülmedi, yalnız birim testiyle sınandı. İlk sürümde 425 kelimelik metnin güçlendirmesi 125 saniye sürüp kenarda 524 almıştı; düşünme süresi sınırlandıktan sonra 65 saniyedir. 450 kelimenin üstündeki metinler REST'te yine 100 saniyeye dayanabilir; onlar için MCP yolu kullanılır.
+
+### Uzunluk kalibrasyonu ve 16.49 kesintisi
+
+Ajan yolundan (`pitch_score`, arka plan önceliği) sentetik İngilizce metinlerle ölçüldü; parti 4, başarısız deneme yok:
+
+| Kelime | TRIBE ölçüm süresi | Tepe ayrılan / rezerve GPU belleği |
+|---:|---:|---:|
+| 42 | 2,0 sn | 6,71 / 6,75 GiB |
+| 126 | 3,1 sn | 6,83 / 6,90 GiB |
+| 378 | 11,4 sn | 7,19 / 7,27 GiB |
+| 621 | 28,0 sn | 7,55 / 7,63 GiB |
+| 1.000 | ölçülemedi | ölçülemedi |
+
+Bu değerlerle kabul kapısının eşikleri (400 kelimeye kadar 8 GiB, üstü 11 GiB) yerinde kalır; 621 kelimede 11 GiB ihtiyatlıdır.
+
+1.000 kelimelik iş koşarken, 10 Aralık 2026 saat 16.48–16.49'da sunucunun tamamına erişim kesildi: `pitchserver.machinity.ai`, `pitch.machinity.ai` ve `machinity.ai` Cloudflare'den 523 döndü, SSH (2022) "No route to host" verdi, ping yanıtsız kaldı. Bu bölüm yazılırken (17.20) erişim dönmemişti ve neden bilinmiyordu: sunucunun kendisi mi yoksa ağı mı düştü, kalibrasyon işiyle ilgisi var mı, kayıtlara bakılamadan söylenemez. Zamanlama örtüştüğü için neden anlaşılana kadar uzun metinli iş çalıştırılmaz; sunucu dönünce açılış zamanı, çekirdek ve bellek kayıtları ile konteyner durumu okunup sonuç bu bölüme işlenir.
+
+### Kalite kanıtı ve yazım modeli kararı
+
+Eşikler sonuç görülmeden kondu (plan belgesi, TBD-8). Son yapılandırmada on iki vakanın tamamında: istekler başarılı, seçilen metinde eklenen ya da düşen olgu yok, üç aday birbirinden farklı, üç tekrarlı vakalarda rapor puanı farkı 0–1, süreler sınırın altında, bütün adımlar `anthropic/` modellerinde. On iki vakanın dokuzunda yeniden yazım seçildi, üçünde kaynak korundu.
+
+Codex'in görmediği dokuz vakalık ayrı bir sınama seti (yalnız yerelde tutulur) iki gerçek kusur yakaladı ve ikisi de düzeltildi: düşen ayrıntı denetimi `It's` ve `TL'dir` sözcüklerini ad sanıp iyi adayları eliyordu; uzunluk kuralı 54 adayın 22'sini yalnız bir cümle uzun oldukları için reddediyordu.
+
+Yazım modeli kör karşılaştırmalarla seçildi; hakem başka bir sağlayıcının modeliydi (Codex, GPT) ve hangi setin hangi modelden geldiğini görmedi:
+
+| Karşılaştırma | Haiku | Öbür model | Berabere |
+|---|---:|---:|---:|
+| Taslak setleri, eski talimatlar: Haiku–Opus (11 vaka) | 1 | 10 | 0 |
+| Taslak setleri, yeni talimatlar: Haiku–Opus (10 vaka) | 4 | 5 | 1 |
+| Taslak setleri, yeni talimatlar: Haiku–Sonnet (10 vaka) | 2 | 8 | 0 |
+| Son metinler, sınama seti, eski uzunluk kuralı: Haiku–Sonnet (6 çift) | 3 | 3 | 0 |
+| Son metinler, sınama seti, yeni uzunluk kuralı: Haiku–Sonnet (7 geçerli çift) | 2 | 5 | 0 |
+
+Önceden konan eşik (Haiku'nun on iki vakanın en az sekizinde eşit ya da üstün bulunması) hiçbir turda tutmadı. Düşünmesi kapatılan Haiku ayrıca kaynağı aynen kopyaladı ya da uzunluğu aştı; düşünmesi açıkken 211 kelimelik metinde yazım 49 saniye sürdü. Bu yüzden yalnız yazım adımı Sonnet 5.5'e alındı: Opus'un yarı fiyatıdır ve süresi Haiku'yla aynı düzeydedir. Güçlendirme başına kaba bedel (liste fiyatı ve ölçülen token'larla) tümü Haiku iken yaklaşık 0,4 sent, yazım Sonnet'teyken 2–3 senttir. Geri almak için `OPENROUTER_REFINER_MODEL` değeri Haiku kimliğine çevrilir.
+
+Sınırlar: vakalar sentetiktir, hakem tek bir modeldir, örneklem küçüktür. Eski uzunluk kuralıyla yapılan turda hakem altı çiftin üçünde değiştirilmemiş kaynağı "iyileştirilmiş" diye seçilen yeniden yazıma tercih etti; seçim puanı insan tercihiyle doğrulanmış değildir ve `improved` alanı model tahmini olarak okunmalıdır. Gerçek muhatapların tepkisi ölçülmedi.
+
+### Bu bilgisayardaki kurulum ve açık kalanlar
+
+Claude Code'da (kullanıcı kapsamı) ve Codex'te `pitch` adlı MCP sunucusu kayıtlıdır; belirteç yerel bir dosyadadır ve Git'e girmez. Yeni belirteç sunucuda `docker exec pitchserver_tribe python3 -m tribe_service.auth token add <ad>` ile üretilir.
+
+Açık kalanlar: eski OpenRouter anahtarının panelden iptali (sahibin işi; sunucudaki eski yedek ve geri dönüş dosyaları onu hâlâ içerir); GPU'nun yedi günlük boşluk oranının 17 Aralık'tan sonra `/health` içinden okunması (plan belgesi, T-1); model boşaltılmışken de süreçte kalan yaklaşık 260 MiB GPU belleği.

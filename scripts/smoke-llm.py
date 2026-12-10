@@ -99,7 +99,7 @@ def run_case(case, show_drafts):
     require(len(candidates) == 3 and len(distinct) == 4,
             "Writer did not return three distinct alternatives to the source.")
     facts = message + "\n" + persona
-    minimum, maximum = llm_layer._refine_length_bounds(message)
+    minimum, maximum = llm_layer._refine_target_length_bounds(len(message.split()))
     for candidate in candidates:
         require(minimum <= len(candidate.split()) <= maximum, "Draft exceeded the source length band.")
         require(not llm_layer._refine_concrete_details(candidate, relative_to=facts), "Draft added concrete details.")

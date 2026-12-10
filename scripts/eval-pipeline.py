@@ -250,7 +250,7 @@ def text_violations(text, case, answers):
         issues["placeholder"] = placeholders
     if not language_matches(text, case["language"]):
         issues["language"] = case["language"]
-    minimum, maximum = llm_layer._refine_length_bounds(source)
+    minimum, maximum = llm_layer._refine_acceptance_length_bounds(len(source.split()))
     words = len(text.split())
     if not minimum <= words <= maximum:
         issues["length"] = {"words": words, "min": minimum, "max": maximum}

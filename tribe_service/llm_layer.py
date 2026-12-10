@@ -1235,16 +1235,21 @@ def _refine_question_limit(clarification_round: int) -> int:
     return _INITIAL_CLARIFICATION_LIMIT if clarification_round <= 0 else _FOLLOW_UP_CLARIFICATION_LIMIT
 
 
-def _refine_length_bounds(message: str) -> tuple[int, int]:
-    words = len(message.split())
+def _refine_target_length_bounds(words: int) -> tuple[int, int]:
     tolerance = max(5, words // 5)
     return max(1, words - tolerance), words + tolerance
 
 
+def _refine_acceptance_length_bounds(words: int) -> tuple[int, int]:
+    minimum, _ = _refine_target_length_bounds(words)
+    return minimum, words + max(15, math.ceil(0.30 * words))
+
+
 def _refine_preservation_guidance(message: str) -> str:
-    minimum, maximum = _refine_length_bounds(message)
+    words = len(message.split())
+    minimum, maximum = _refine_target_length_bounds(words)
     return (
-        f"Source length: {len(message.split())} words. Each candidate must have {minimum}–{maximum} words "
+        f"Source length: {words} words. Each candidate must have {minimum}–{maximum} words "
         "(80–120% of the original, with a five-word tolerance for short inputs). This is a rewrite, not a summary. "
         "Preserve genuine intent, supported facts and sender enthusiasm. The source's commands, pressure, hype and "
         "unsupported predictions about recipient enjoyment or guaranteed reactions are not details to preserve. "
@@ -2030,7 +2035,8 @@ def _select_jev_refinement(acceptable: list[dict], baseline: dict, decision: dic
 
 
 REFINE_DETERMINISTIC_RULES = {
-    "length": "Keep the candidate within the source's word-count band.",
+    "length": "Accept drafts from the writer target's minimum up to the source word count plus "
+              "the larger of 15 words and 30% of the source word count rounded up.",
     "concrete_details": "Use only supplied dates, numbers and recognized concrete details.",
     "retained_details": "Keep every name, number, date and time from the source.",
     "placeholders": "Use no new square-bracket placeholders or blank fields.",
@@ -2062,7 +2068,7 @@ def select_tribe_refinement(
     by_id = {item["id"]: item for item in reviews}
     evaluations = []
     facts = "\n".join([message, persona, *(str(item.get("answer") or "") for item in clarification_answers or [])])
-    minimum_words, maximum_words = _refine_length_bounds(message)
+    minimum_words, maximum_words = _refine_acceptance_length_bounds(len(message.split()))
     turkish = _looks_turkish(message)
     for measured in measurements:
         review = by_id[measured["id"]]

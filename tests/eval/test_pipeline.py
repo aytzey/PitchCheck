@@ -34,6 +34,15 @@ def test_clean_fixture(run, tmp_path, capsys):
     assert "PASS f" in (tmp_path / "summary.md").read_text()
 
 
+def test_check_accepts_a_draft_above_the_writer_target(run, tmp_path):
+    body = run["cases"][CASE_ID]["refine"]["attempts"][0]["body"]
+    draft = body["refined_message"] + " You can look it over at your pace and tell me what you think."
+    body["refined_message"] = draft
+    body["tribe_guidance"]["evaluations"][1]["message"] = draft
+    pipeline.write_json(tmp_path / "run.json", run)
+    assert pipeline.main(["check", str(tmp_path)]) == 0
+
+
 @pytest.mark.parametrize(("text", "issue"), [
     ("On Friday I can email the sample layout for $80. Would you like a copy?", "unsupported_detail"),
     ("At 17:30 I can email the sample layout for $80. Would you like a copy?", "unsupported_detail"),

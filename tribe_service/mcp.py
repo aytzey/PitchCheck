@@ -23,7 +23,8 @@ from tribe_service.auth import AgentToken, InvalidCredentialsError
 from tribe_service.errors import PitchError
 from tribe_service.llm_layer import (
     REFINE_DETERMINISTIC_RULES,
-    _refine_length_bounds,
+    _refine_acceptance_length_bounds,
+    _refine_target_length_bounds,
     build_refine_writer_prompts,
     plan_tribe_refinement,
     refine_pitch_message,
@@ -290,10 +291,13 @@ class McpJobs:
         if job.tool == "pitch_brief":
             system, user = build_refine_writer_prompts(*inputs, force_rewrite=True, decision_strategy=strategy)
             job.brief = (_source_key(args), baseline, strategy)
-            minimum, maximum = _refine_length_bounds(args.message)
+            words = len(args.message.split())
+            minimum, maximum = _refine_acceptance_length_bounds(words)
+            target_minimum, target_maximum = _refine_target_length_bounds(words)
             return {
                 "system_prompt": system, "user_prompt": user, "strategy": strategy["choices"],
                 "length_band": {"min_words": minimum, "max_words": maximum},
+                "length_target": {"min_words": target_minimum, "max_words": target_maximum},
                 "validators": REFINE_DETERMINISTIC_RULES, "source": _measurement_summary(baseline),
                 "candidate_format": "Pass 1–3 complete message strings as candidates, in c1/c2/c3 order.",
             }

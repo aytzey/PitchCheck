@@ -69,12 +69,12 @@ services:
     labels:
       traefik.enable: "true"
       traefik.docker.network: machinity_proxy_net
-      traefik.http.routers.pitchserver.rule: Host(`pitchserver.machinity.ai`)
+      traefik.http.routers.pitchserver.rule: Host(`${PITCHSERVER_HOST:?Set PITCHSERVER_HOST to the self-hosted hostname}`)
       traefik.http.routers.pitchserver.entrypoints: websecure
       traefik.http.routers.pitchserver.tls: "true"
       traefik.http.routers.pitchserver.tls.certresolver: le
       traefik.http.services.pitchserver.loadbalancer.server.port: "8090"
-      traefik.http.routers.pitchserver-http.rule: Host(`pitchserver.machinity.ai`)
+      traefik.http.routers.pitchserver-http.rule: Host(`${PITCHSERVER_HOST:?Set PITCHSERVER_HOST to the self-hosted hostname}`)
       traefik.http.routers.pitchserver-http.entrypoints: web
       traefik.http.routers.pitchserver-http.middlewares: pitchserver-redirect
       traefik.http.middlewares.pitchserver-redirect.redirectscheme.scheme: https

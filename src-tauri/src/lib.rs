@@ -4,10 +4,8 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
-    net::TcpListener,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::Command,
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,11 +20,7 @@ const VAST_BOOTSTRAP_IMAGE: &str = "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-devel"
 const LOCAL_CONTAINER_NAME: &str = "pitchcheck-tribe-service";
 const LOCAL_MODELS_VOLUME: &str = "pitchcheck_tribe_models";
 const LOCAL_SERVICE_URL: &str = "http://127.0.0.1:8090";
-const PITCH_SERVER_HOST: &str = "78.186.120.189";
-const PITCH_SERVER_SSH_PORT: &str = "2022";
-const PITCH_SERVER_USER: &str = "dkmserver";
-const PITCH_SERVER_WORKDIR: &str = "/home/dkmserver/Desktop/Machinity/aytug/pitchserver";
-const PITCH_SERVER_REMOTE_PORT: u16 = 18090;
+const PITCH_SERVER_URL: &str = "https://aytzey--pitchserver-web.us-east.modal.run";
 const APP_ENV_FILENAME: &str = "runtime.env";
 const SERVICE_ENV_FILENAME: &str = "service.env";
 const TRIBE_PORT: u16 = 8090;
@@ -111,7 +105,6 @@ impl Default for RuntimeStatus {
 pub struct RuntimeConfig {
     runtime_kind: Option<String>,
     vast_api_key: Option<String>,
-    pitch_server_ssh_password: Option<String>,
     pitch_server_username: Option<String>,
     pitch_server_password: Option<String>,
     open_router_api_key: Option<String>,
@@ -236,7 +229,6 @@ pub struct SetupActionResult {
 
 struct AppState {
     status: Mutex<RuntimeStatus>,
-    pitch_server_tunnel: Mutex<Option<Child>>,
     pitch_server_auth_token: Mutex<Option<String>>,
     client: Client,
 }
@@ -250,7 +242,6 @@ pub fn run() {
             let status = load_status(app.handle()).unwrap_or_default();
             app.manage(AppState {
                 status: Mutex::new(status),
-                pitch_server_tunnel: Mutex::new(None),
                 pitch_server_auth_token: Mutex::new(None),
                 client: Client::new(),
             });
@@ -392,16 +383,13 @@ async fn connect_runtime(
         let configured_image = clean_image(config.image.as_deref());
         let requested_runtime = selected_runtime_kind(&config);
         if requested_runtime == "pitchserver" {
-            stop_pitch_server_tunnel(&state)?;
             clear_pitch_server_auth_token(&state)?;
-            let (status, tunnel, auth_token) =
+            let (status, auth_token) =
                 connect_pitch_server(&state.client, local_gpu, &config).await?;
             replace_status(&app, &state, status.clone())?;
-            store_pitch_server_tunnel(&state, tunnel)?;
             store_pitch_server_auth_token(&state, auth_token)?;
             return Ok(status);
         }
-        stop_pitch_server_tunnel(&state)?;
         clear_pitch_server_auth_token(&state)?;
 
         if local_gpu.available {
@@ -480,7 +468,6 @@ async fn disconnect_runtime(
                     )
                     .await;
                 }
-                stop_pitch_server_tunnel(&state)?;
                 clear_pitch_server_auth_token(&state)?;
             }
             "vast" => {
@@ -1354,7 +1341,6 @@ fn merge_runtime_config(app: &AppHandle, config: RuntimeConfig) -> RuntimeResult
     Ok(RuntimeConfig {
         runtime_kind: first_non_empty(config.runtime_kind, None),
         vast_api_key: first_non_empty(config.vast_api_key, saved.vast_api_key),
-        pitch_server_ssh_password: first_non_empty(config.pitch_server_ssh_password, None),
         pitch_server_username: first_non_empty(config.pitch_server_username, None),
         pitch_server_password: first_non_empty(config.pitch_server_password, None),
         open_router_api_key: first_non_empty(config.open_router_api_key, saved.open_router_api_key),
@@ -1487,7 +1473,6 @@ async fn build_setup_status(client: &Client, image: &str) -> SetupStatus {
         .await
         .map(|response| response.status().is_success())
         .unwrap_or(false);
-    let pitch_server_ssh_ready = command_exists("ssh") && command_exists("sshpass");
 
     let mut steps = vec![
         SetupStep {
@@ -1597,18 +1582,6 @@ async fn build_setup_status(client: &Client, image: &str) -> SetupStatus {
             url: Some("https://cloud.vast.ai/account/".to_string()),
         },
         SetupStep {
-            key: "pitchserver_ssh".to_string(),
-            title: "PitchServer SSH tunnel".to_string(),
-            status: if pitch_server_ssh_ready { "ok" } else { "warning" }.to_string(),
-            detail: if pitch_server_ssh_ready {
-                "OpenSSH and sshpass are available for the RTX5080 PitchServer runtime.".to_string()
-            } else {
-                "Install OpenSSH and sshpass to use PitchServer from the desktop app.".to_string()
-            },
-            action_label: None,
-            url: None,
-        },
-        SetupStep {
             key: "github_release".to_string(),
             title: "Auto updates".to_string(),
             status: if release_reachable { "ok" } else { "warning" }.to_string(),
@@ -1647,11 +1620,6 @@ fn command_available(command: &str) -> bool {
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
-}
-
-fn command_exists(command: &str) -> bool {
-    Command::new(command).arg("-V").output().is_ok()
-        || Command::new(command).arg("--version").output().is_ok()
 }
 
 fn docker_install_url() -> &'static str {
@@ -1800,17 +1768,7 @@ async fn connect_pitch_server(
     client: &Client,
     local_gpu: LocalGpuInfo,
     config: &RuntimeConfig,
-) -> RuntimeResult<(RuntimeStatus, Child, String)> {
-    let password = config
-        .pitch_server_ssh_password
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            RuntimeError::Message(
-                "PitchServer SSH password is required for this runtime.".to_string(),
-            )
-        })?;
+) -> RuntimeResult<(RuntimeStatus, String)> {
     let username = config
         .pitch_server_username
         .as_deref()
@@ -1826,69 +1784,23 @@ async fn connect_pitch_server(
         .ok_or_else(|| {
             RuntimeError::Message("PitchServer password is required for this runtime.".to_string())
         })?;
-    ensure_pitch_server_ssh_tools()?;
-
-    let script = pitch_server_remote_script();
-    let server_image = pitch_server_ssh_output(password, &script)?
-        .trim()
-        .to_string();
-
-    let local_port = reserve_local_port()?;
-    let mut tunnel = spawn_pitch_server_tunnel(password, local_port)?;
-    sleep(Duration::from_secs(2)).await;
-    if let Some(status) = tunnel.try_wait()? {
-        return Err(RuntimeError::Message(format!(
-            "PitchServer SSH tunnel exited before the runtime was reachable: {status}"
-        )));
-    }
-
-    let service_url = format!("http://127.0.0.1:{local_port}");
-    if let Err(error) = wait_for_health(client, &service_url, Duration::from_secs(900)).await {
-        let _ = tunnel.kill();
-        let _ = tunnel.wait();
-        return Err(error);
-    }
-    let token = match login_pitch_server(client, &service_url, username, service_password).await {
-        Ok(token) => token,
-        Err(error) => {
-            let _ = tunnel.kill();
-            let _ = tunnel.wait();
-            return Err(error);
-        }
-    };
+    wait_for_health(client, PITCH_SERVER_URL, Duration::from_secs(120)).await?;
+    let token = login_pitch_server(client, PITCH_SERVER_URL, username, service_password).await?;
 
     Ok((
         RuntimeStatus {
             mode: "pitchserver".to_string(),
             connected: true,
-            service_url: Some(service_url),
+            service_url: Some(PITCH_SERVER_URL.to_string()),
             local_gpu,
-            container_id: Some("pitchserver_tribe".to_string()),
+            container_id: None,
             vast_instance_id: None,
             offer: None,
-            image: server_image,
+            image: String::new(),
             last_error: None,
         },
-        tunnel,
         token,
     ))
-}
-
-fn pitch_server_remote_script() -> String {
-    format!(
-        r#"set -euo pipefail
-cd "{workdir}"
-if [ ! -f docker-compose.yml ]; then
-  echo "PitchServer release is not installed. Deploy the managed server release first." >&2
-  exit 1
-fi
-if [ "$(docker inspect --format '{{{{.State.Running}}}}' pitchserver_tribe 2>/dev/null || true)" != "true" ]; then
-  docker compose up -d --no-deps --pull never tribe >&2
-fi
-docker inspect --format '{{{{.Image}}}}' pitchserver_tribe
-"#,
-        workdir = PITCH_SERVER_WORKDIR,
-    )
 }
 
 fn pitch_server_credential_change_payload(request: &PitchServerCredentialChangeRequest) -> Value {
@@ -1997,95 +1909,6 @@ async fn unload_pitch_server_pipeline(
     Ok(())
 }
 
-fn pitch_server_ssh_output(password: &str, script: &str) -> RuntimeResult<String> {
-    let target = pitch_server_ssh_target();
-    let mut child = Command::new("sshpass")
-        .env("SSHPASS", password)
-        .args([
-            "-e",
-            "ssh",
-            "-p",
-            PITCH_SERVER_SSH_PORT,
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=3",
-            &target,
-            "bash",
-            "-s",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes())?;
-    }
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        Err(RuntimeError::Message(format!(
-            "PitchServer SSH command failed: {}{}",
-            String::from_utf8_lossy(&output.stderr).trim(),
-            if output.stdout.is_empty() {
-                String::new()
-            } else {
-                format!("\n{}", String::from_utf8_lossy(&output.stdout).trim())
-            }
-        )))
-    }
-}
-
-fn spawn_pitch_server_tunnel(password: &str, local_port: u16) -> RuntimeResult<Child> {
-    let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{PITCH_SERVER_REMOTE_PORT}");
-    let target = pitch_server_ssh_target();
-    Ok(Command::new("sshpass")
-        .env("SSHPASS", password)
-        .args([
-            "-e",
-            "ssh",
-            "-N",
-            "-p",
-            PITCH_SERVER_SSH_PORT,
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-L",
-            &forward,
-            &target,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?)
-}
-
-fn pitch_server_ssh_target() -> String {
-    format!("{PITCH_SERVER_USER}@{PITCH_SERVER_HOST}")
-}
-
-fn reserve_local_port() -> RuntimeResult<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    Ok(listener.local_addr()?.port())
-}
-
-fn store_pitch_server_tunnel(state: &AppState, tunnel: Child) -> RuntimeResult<()> {
-    let mut guard = state
-        .pitch_server_tunnel
-        .lock()
-        .map_err(|_| RuntimeError::StateLock)?;
-    *guard = Some(tunnel);
-    Ok(())
-}
-
 fn store_pitch_server_auth_token(state: &AppState, token: String) -> RuntimeResult<()> {
     let mut guard = state
         .pitch_server_auth_token
@@ -2114,29 +1937,6 @@ fn clear_pitch_server_auth_token(state: &AppState) -> RuntimeResult<()> {
         .lock()
         .map_err(|_| RuntimeError::StateLock)?;
     *guard = None;
-    Ok(())
-}
-
-fn stop_pitch_server_tunnel(state: &AppState) -> RuntimeResult<()> {
-    let mut guard = state
-        .pitch_server_tunnel
-        .lock()
-        .map_err(|_| RuntimeError::StateLock)?;
-    if let Some(mut tunnel) = guard.take() {
-        let _ = tunnel.kill();
-        let _ = tunnel.wait();
-    }
-    Ok(())
-}
-
-fn ensure_pitch_server_ssh_tools() -> RuntimeResult<()> {
-    for command in ["ssh", "sshpass"] {
-        if !command_exists(command) {
-            return Err(RuntimeError::Message(format!(
-                "PitchServer runtime requires `{command}` on this machine."
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -3000,21 +2800,5 @@ mod tests {
         );
         assert_eq!(questions[1].id, "proof");
         assert_eq!(questions[1].why, "Avoids unverified social proof.");
-    }
-
-    #[test]
-    fn pitch_server_connection_preserves_the_managed_release() {
-        let script = pitch_server_remote_script();
-        assert!(script.contains("docker inspect"));
-        assert!(script.contains("--no-deps --pull never tribe"));
-        for unsafe_action in [
-            "cat >",
-            "crontab",
-            "docker compose pull",
-            "--remove-orphans",
-            "service.env",
-        ] {
-            assert!(!script.contains(unsafe_action), "{unsafe_action}");
-        }
     }
 }

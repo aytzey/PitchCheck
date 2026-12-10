@@ -43,4 +43,4 @@ Both runtime modes expect a compatible scoring service:
 Health checks:
 - `GET {baseUrl}/health` **or** `GET {baseUrl}/api/health`
 
-Vast mode can optionally attach `Authorization: Bearer <key>`.
+The default PitchServer runs on Modal and uses the direct REST endpoints. Enter your existing PitchServer username and password to score. Vast mode can optionally attach `Authorization: Bearer <key>`.

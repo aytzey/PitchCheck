@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+vi.hoisted(() => {
+  vi.stubEnv("TRIBE_SERVICE_URL", "http://127.0.0.1:8090");
+  vi.stubEnv("TRIBE_SERVICE_USERNAME", undefined);
+  vi.stubEnv("TRIBE_SERVICE_PASSWORD", undefined);
+});
+
 // Mock fetch globally
 const mockFetch = vi.fn();
 vi.stubGlobal("fetch", mockFetch);

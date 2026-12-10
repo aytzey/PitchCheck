@@ -508,6 +508,36 @@ def _patch_neuralset_hf_text_runtime() -> None:
     LOGGER.info("neuralset HuggingFaceText Accelerate/offload patch applied")
 
 
+def _patch_exca_inflight_worker_identity() -> None:
+    """A persisted cache claim must belong to this incarnation of its PID."""
+    from exca.cachedict.inflight import WorkerInfo
+
+    if getattr(WorkerInfo, "_pitchscore_identity_patched", False):
+        return
+    original_is_alive = WorkerInfo.is_alive
+
+    def is_alive(self):
+        if not original_is_alive(self):
+            return False
+        if self.job_id is not None or self.claimed_at is None:
+            return True
+        try:
+            stat = Path(f"/proc/{self.pid}/stat").read_text()
+            start_ticks = int(stat.rsplit(")", 1)[1].split()[19])
+            boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                        if line.startswith("btime "))
+            started_at = boot + start_ticks / os.sysconf("SC_CLK_TCK")
+        except FileNotFoundError:
+            return not Path("/proc").is_dir()
+        except (OSError, ValueError, IndexError, StopIteration):
+            return True
+        # /proc btime has one-second precision; keep claims made as the process starts.
+        return started_at <= self.claimed_at + 1.0
+
+    WorkerInfo.is_alive = is_alive
+    WorkerInfo._pitchscore_identity_patched = True
+
+
 def _patch_tribe_text_model_lifetime() -> None:
     """Honor our existing unload policy: upstream frees the text encoder after every pitch."""
     import importlib
@@ -769,6 +799,7 @@ def _load_model() -> Any:
         # Real model loading
         try:
             _patch_exca_no_value_alias()
+            _patch_exca_inflight_worker_identity()
             _patch_whisperx_runtime()
             _patch_neuralset_hf_text_runtime()
             _patch_tribe_text_model_lifetime()

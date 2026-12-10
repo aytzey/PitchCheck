@@ -411,7 +411,7 @@ Atlanan iki test resmî MCP istemci paketini ister; imajda o paket yoktur, aynı
 
 MCP denemesinde belirteçsiz istek 401, `GET /mcp` 405 döndü; iş bitince model boşaltıldı. Bırakma denemesinde dış yükü, kendi imajımızdan açılan geçici bir konteyner üretti; başka servise dokunulmadı. Çalışan bir ajan işinin iki metin arasında bırakması canlıda ölçülmedi, yalnız birim testiyle sınandı. İlk sürümde 425 kelimelik metnin güçlendirmesi 125 saniye sürüp kenarda 524 almıştı; düşünme süresi sınırlandıktan sonra 65 saniyedir. 450 kelimenin üstündeki metinler REST'te yine 100 saniyeye dayanabilir; onlar için MCP yolu kullanılır.
 
-### Uzunluk kalibrasyonu ve 16.49 kesintisi
+### Uzunluk kalibrasyonu ve 16.48 kesintisi
 
 Ajan yolundan (`pitch_score`, arka plan önceliği) sentetik İngilizce metinlerle ölçüldü; parti 4, başarısız deneme yok:
 
@@ -425,7 +425,24 @@ Ajan yolundan (`pitch_score`, arka plan önceliği) sentetik İngilizce metinler
 
 Bu değerlerle kabul kapısının eşikleri (400 kelimeye kadar 8 GiB, üstü 11 GiB) yerinde kalır; 621 kelimede 11 GiB ihtiyatlıdır.
 
-1.000 kelimelik iş koşarken, 10 Aralık 2026 saat 16.48–16.49'da sunucunun tamamına erişim kesildi: `pitchserver.machinity.ai`, `pitch.machinity.ai` ve `machinity.ai` Cloudflare'den 523 döndü, SSH (2022) "No route to host" verdi, ping yanıtsız kaldı. Bu bölüm yazılırken (17.20) erişim dönmemişti ve neden bilinmiyordu: sunucunun kendisi mi yoksa ağı mı düştü, kalibrasyon işiyle ilgisi var mı, kayıtlara bakılamadan söylenemez. Zamanlama örtüştüğü için neden anlaşılana kadar uzun metinli iş çalıştırılmaz; sunucu dönünce açılış zamanı, çekirdek ve bellek kayıtları ile konteyner durumu okunup sonuç bu bölüme işlenir.
+**Kesinti.** 10 Aralık 2026'da, 1.000 kelimelik iş koşarken sunucu kapandı ve 18.02'de yeniden açıldı; bu sürede sunucudaki bütün servisler erişilemezdi (Cloudflare 523, SSH yok). Sunucu dönünce okunan kayıtlar:
+
+| Saat (+03) | Kayıt | Kaynak |
+|---|---|---|
+| 16.47.12 | 621 kelimelik ölçüm bitti (tepe rezerve 7,63 GiB) | konteyner logu |
+| 16.47.26 | 1.000 kelimelik iş metin kodlamaya başladı (`0/1000`) | konteyner logu |
+| 16.48.11 dolayı | 45 saniyelik bekleme "sürüyor" yanıtıyla döndü; makine ayaktaydı | konteyner logu, istemci |
+| 16.48.51 | Sonraki istemci çağrısı sunucudan yanıt alamadı | istemci çıktısı |
+| 16.45.20 | Önceki açılışın günlüğündeki son satır (sıradan bir sshd satırı) | `journalctl -b -1` |
+| 18.02.03 | Yeni açılış | `journalctl --list-boots` |
+
+Makine, 1.000 kelimelik iş GPU'da çalışmaya başladıktan 45–85 saniye sonra durdu. Kapanış kaydı yoktur; önceki açılışın günlüğünde bellek tükenmesi, GPU sürücü hatası, ısı ya da güç satırı bulunmadı, çökme dökümü oluşmadı. Günlük çöküşten birkaç dakika önce bittiği için son anlar kayıtlı olmayabilir. Konteynerimiz bellek yüzünden öldürülmüş görünmüyor (`OOMKilled=false`). Makine bir masaüstü anakartıdır (ASUS TUF GAMING Z890-PLUS); UPS yazılımı çalışmıyor.
+
+Bu kayıtlar nedeni göstermez. Zamanlama, işimizi birinci şüpheli yapar: servisin o güne dek kesintisiz en uzun GPU yükü 28 saniyeydi (621 kelime), bu iş bir dakikayı bulacaktı. Aynı anda yaşanmış bir elektrik kesintisi de dışlanamaz. Ayırt edecek bilgiler sunucunun dışındadır: o saatte binada elektrik gitti mi, makineyi 18.02'de kim açtı, anakartın donanım olay kaydı ne diyor.
+
+Etki: yeniden açılıştan sonra bizim servis kendiliğinden ayağa kalktı ve sağlıklıdır. Kesintiden önce çalışan 323 konteynerin 82'si açılıştan üç dakika sonra çalışmıyordu (ad öneklerine göre `uretim` 47, `telemetry` 10, `crm` 7, `factory` 7, `csv` 6, `sales` 5); bunlar başka projelerindir ve onlara dokunulmadı.
+
+Önlem (yalnız bizim serviste, 18.06): kabul edilen en uzun mesaj 30.000 karakterden **3.500 karaktere** indirildi (`PITCHCHECK_MAX_MESSAGE_CHARS`, `audit-maxchars-3500-*`). Bu, iki aydır defalarca sorunsuz çalışmış aralıktır (yaklaşık 450 kelime; metin başına en çok 12–15 saniye GPU). Neden anlaşılmadan sınır kaldırılmaz ve 621 kelimenin üstü yeniden denenmez.
 
 ### Kalite kanıtı ve yazım modeli kararı
 
@@ -451,4 +468,4 @@ Sınırlar: vakalar sentetiktir, hakem tek bir modeldir, örneklem küçüktür.
 
 Claude Code'da (kullanıcı kapsamı) ve Codex'te `pitch` adlı MCP sunucusu kayıtlıdır; belirteç yerel bir dosyadadır ve Git'e girmez. Yeni belirteç sunucuda `docker exec pitchserver_tribe python3 -m tribe_service.auth token add <ad>` ile üretilir.
 
-Açık kalanlar: eski OpenRouter anahtarının panelden iptali (sahibin işi; sunucudaki eski yedek ve geri dönüş dosyaları onu hâlâ içerir); GPU'nun yedi günlük boşluk oranının 17 Aralık'tan sonra `/health` içinden okunması (plan belgesi, T-1); model boşaltılmışken de süreçte kalan yaklaşık 260 MiB GPU belleği.
+Açık kalanlar: 16.48 kesintisinin nedeni ve buna bağlı uzunluk sınırı; eski OpenRouter anahtarının panelden iptali (sahibin işi; sunucudaki eski yedek ve geri dönüş dosyaları onu hâlâ içerir); GPU'nun yedi günlük boşluk oranının 17 Aralık'tan sonra `/health` içinden okunması (plan belgesi, T-1); model boşaltılmışken de süreçte kalan yaklaşık 260 MiB GPU belleği.

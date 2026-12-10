@@ -352,7 +352,7 @@ Mobil ve masaüstü arayüz değişikliği; TRIBE modelinin ya da kodlayıcını
 |---|---|---|---|---|
 | TBD-1 | 1.1 | Kapandı (10 Aralık): kod PitchCheck deposunda, aynı serviste; iş dalı GitHub'a itilir. | | |
 | TBD-2 | 4.2 D-07 | Kapandı: yüklü beklerken ölçülen bırakma süresi 2,9 sn (eşik 10 sn). Çalışan ajan işinin metin sınırında bırakması canlıda ölçülmedi, birim testiyle sınandı. | | |
-| TBD-3 | 5.2 | 42–621 kelime ölçüldü (tepe rezerve 6,75–7,63 GiB); 8 / 11 GiB eşikleri yerinde kaldı. 1.000 kelime ölçülemedi: iş koşarken sunucuya erişim kesildi (`server-runtime-audit.md`). Uzun metin için üst sınır ve bellek davranışı açık. | Neden anlaşılana kadar uzun metinli iş çalıştırılmaz. | Sahip |
+| TBD-3 | 5.2 | 42–621 kelime ölçüldü (tepe rezerve 6,75–7,63 GiB); 8 / 11 GiB eşikleri yerinde kaldı. 1.000 kelimelik ölçüm sırasında sunucu kapandı; neden kayıtlardan çıkmadı (`server-runtime-audit.md`). Önlem olarak mesaj üst sınırı 3.500 karaktere indirildi. | Neden anlaşılınca sınır yeniden değerlendirilir; o zamana dek 621 kelimenin üstü denenmez. | Sahip |
 | TBD-4 | 6, S-2 | Kapandı: 30 dakika uygulandı (`TRIBE_BACKGROUND_MAX_WAIT_SECONDS=1800`). | | |
 | TBD-5 | 5.3d | Kapandı (10 Aralık): Haiku 5.5; Opus yalnız zorunlu kalınan adımda. | | |
 | TBD-6 | 5.3g | Hesap ayarına dokunulmadı; OpenRouter'ın varsayılanı geçerli (anahtar hata verirse krediye düşer). | Sahip isterse panelden kapatır. | Sahip |

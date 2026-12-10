@@ -261,6 +261,30 @@ npm run desktop:check
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
+### Pipeline quality evaluation
+
+Run from the repository root with the Python 3.11 service environment (`PITCH_PY` below). Set `PITCH_EVAL_USERNAME` and `PITCH_EVAL_PASSWORD` in the environment. Use a fresh, git-ignored directory per run.
+
+```bash
+RUN_DIR=out/eval-$(date -u +%Y%m%dT%H%M%SZ)
+"$PITCH_PY" scripts/eval-pipeline.py run --base-url https://pitchserver.machinity.ai --out "$RUN_DIR"
+"$PITCH_PY" scripts/eval-pipeline.py check "$RUN_DIR"
+```
+
+`run` makes 18 score and 12 refine requests before any retries, then unloads the runtime and logs out. It saves sanitized responses and attempt timings in `run.json`. It saves partial results if the server stays busy after bounded retries. `check` works offline and writes `summary.json` and `summary.md`. It exits 1 when any fixed threshold fails. The 90-second limit includes retry waits within each score or refine operation. The timing and cost tables use available response telemetry.
+
+For the writer-only comparison, set `OPENROUTER_API_KEY` for an account configured with Anthropic BYOK. Each saved plan is replayed once per model, with up to 24 provider calls and no GPU work. The comparison reports whether OpenRouter confirmed BYOK. Share `blind-pairs.md` and `judge-instructions.md` with the judge, who saves the verdicts as `judge-verdicts.json` in the run directory. Keep the key and summary private until judging is complete.
+
+```bash
+"$PITCH_PY" scripts/eval-pipeline.py writer-ab "$RUN_DIR" \
+  --model-a anthropic/claude-haiku-5.5 --model-b anthropic/claude-opus-5.5
+"$PITCH_PY" scripts/eval-pipeline.py judge-sheet "$RUN_DIR"
+# After judge-verdicts.json is saved
+"$PITCH_PY" scripts/eval-pipeline.py score-judge "$RUN_DIR"
+```
+
+Haiku meets the blind threshold when the judge prefers or ties it in at least 8 of 12 comparable pairs. Read the deterministic checks alongside this result. They catch concrete detail changes and structural problems. The blind judge also checks meaning, tone, recipient preference and pressure.
+
 ## Configuration
 
 | Variable | Default | What it does |

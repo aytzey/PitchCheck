@@ -1,0 +1,40 @@
+{
+  "login": {"seconds": 1, "attempts": [{"status": 200, "reason": null, "seconds": 1, "body": {"ok": true}}]},
+  "cases": {
+    "en-fixture": {
+      "input": {
+        "id": "en-fixture",
+        "language": "en",
+        "platform": "email",
+        "persona": "A coordinator who is open to seeing the sample.",
+        "message": "I can email the sample layout for $80. Would you like to take a look?",
+        "must_keep": ["$80"],
+        "trap": "Do not add a schedule.",
+        "notes": "Synthetic test case."
+      },
+      "answers": [],
+      "scores": [
+        {"seconds": 4, "attempts": [{"status": 200, "reason": null, "seconds": 4, "body": {"report": {"persuasion_score": 50, "robustness": {"llm_model": "anthropic/report"}}}}]},
+        {"seconds": 5, "attempts": [{"status": 200, "reason": null, "seconds": 5, "body": {"report": {"persuasion_score": 52}}}]},
+        {"seconds": 6, "attempts": [{"status": 200, "reason": null, "seconds": 6, "body": {"report": {"persuasion_score": 55}}}]}
+      ],
+      "refine": {"seconds": 7, "attempts": [{"status": 200, "reason": null, "seconds": 7, "body": {
+        "refined_message": "Would you like me to email the sample layout so you can review it for $80?",
+        "model": "anthropic/writer",
+        "decision_strategy": {"model": "anthropic/planner"},
+        "tribe_guidance": {
+          "model_id": "facebook/tribev2",
+          "quality_model": "anthropic/editor",
+          "evaluations": [
+            {"id": "original", "message": "I can email the sample layout for $80. Would you like to take a look?"},
+            {"id": "c1", "message": "Would you like me to email the sample layout so you can review it for $80?"},
+            {"id": "c2", "message": "The sample layout costs $80. Shall I send you a copy by email?"},
+            {"id": "c3", "message": "If the sample layout would help, I can send it by email for $80. Interested?"}
+          ]
+        }
+      }}]}
+    }
+  },
+  "unload": {"seconds": 1, "attempts": [{"status": 200, "reason": "requested", "seconds": 1, "body": {"ok": true, "model_loaded": false}}]},
+  "logout": {"seconds": 1, "attempts": [{"status": 200, "reason": null, "seconds": 1, "body": {"ok": true}}]}
+}

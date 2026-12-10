@@ -1,5 +1,7 @@
-import subprocess
+import json
 import os
+import subprocess
+from pathlib import Path
 
 
 def test_docker_compose_config_valid():
@@ -13,3 +15,17 @@ def test_docker_compose_config_valid():
         env=env,
     )
     assert result.returncode == 0, f"docker compose config failed: {result.stderr}"
+
+
+def test_pitchserver_gpu_service_has_lower_os_priority(tmp_path):
+    env_file = tmp_path / "service.env"
+    env_file.touch()
+    result = subprocess.run(
+        ["docker", "compose", "-f", "deploy/pitchserver.compose.yml", "config", "--format", "json"],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True,
+        env={**os.environ, "PITCHSERVER_IMAGE": "pitchserver:test", "PITCHSERVER_ENV_FILE": str(env_file)},
+    )
+    assert result.returncode == 0, f"docker compose config failed: {result.stderr}"
+    service = json.loads(result.stdout)["services"]["tribe"]
+    assert service["cpu_shares"] == 128
+    assert service["oom_score_adj"] == 500

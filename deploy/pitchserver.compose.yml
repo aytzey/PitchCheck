@@ -8,6 +8,8 @@ services:
     init: true
     runtime: nvidia
     cpus: 4
+    cpu_shares: 128
+    oom_score_adj: 500
     mem_limit: 12g
     memswap_limit: 12g
     pids_limit: 256

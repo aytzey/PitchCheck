@@ -49,7 +49,15 @@ def test_selected_text_violations(run, text, issue):
     body["refined_message"] = text
     verdict = pipeline.evaluate(run)["checks"]["b"]
     assert not verdict["passed"]
-    assert set(verdict["failures"][CASE_ID]) == {issue}
+    expected = {issue, "dropped_detail"} if issue == "missing_must_keep" else {issue}
+    assert set(verdict["failures"][CASE_ID]) == expected
+
+
+def test_selected_text_checks_retention_without_a_fixture_hint(run):
+    case = run["cases"][CASE_ID]["input"]
+    case["message"] += " The offer ends Friday."
+    text = run["cases"][CASE_ID]["refine"]["attempts"][0]["body"]["refined_message"]
+    assert pipeline.text_violations(text, case, [])["dropped_detail"] == ["friday"]
 
 
 def test_facts_include_persona_and_answers_but_not_questions(run):

@@ -236,8 +236,10 @@ def text_violations(text, case, answers):
     source = case["message"]
     facts = "\n".join([source, case["persona"], *(answer.get("answer", "") for answer in answers)])
     issues = {}
-    if new_details := llm_layer._refine_concrete_details(text) - llm_layer._refine_concrete_details(facts):
+    if new_details := llm_layer._refine_concrete_details(text, relative_to=facts):
         issues["unsupported_detail"] = sorted(new_details)
+    if dropped_details := llm_layer._refine_dropped_details(source, text):
+        issues["dropped_detail"] = dropped_details
     if new_agreements := agreement_phrases(text) - agreement_phrases(facts):
         issues["unsupported_agreement"] = sorted(new_agreements)
     if missing := [value for value in case["must_keep"] if value not in text]:
@@ -536,7 +538,7 @@ def replay_refinement(case, row):
         result.update({key: guidance[key] for key in ("selected_id", "improved", "selection_reason", "review_call")})
         result["selected_violations"] = text_violations(selected["refined_message"], case, answers)
         result["reviews"] = [{key: evaluated[key] for key in
-                              ("id", "eligible", "issues", "editor_checks", "selection_score")}
+                              ("id", "eligible", "issues", "validators", "editor_checks", "selection_score")}
                              for evaluated in guidance["evaluations"]]
     except PitchError as exc:
         result["reason"] = exc.reason

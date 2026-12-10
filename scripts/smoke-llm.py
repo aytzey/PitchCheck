@@ -98,11 +98,11 @@ def run_case(case, show_drafts):
     distinct = {tuple(re.findall(r"\w+", value.casefold())) for value in [message, *candidates]}
     require(len(candidates) == 3 and len(distinct) == 4,
             "Writer did not return three distinct alternatives to the source.")
-    supported_details = llm_layer._refine_concrete_details(message + "\n" + persona)
+    facts = message + "\n" + persona
     minimum, maximum = llm_layer._refine_length_bounds(message)
     for candidate in candidates:
         require(minimum <= len(candidate.split()) <= maximum, "Draft exceeded the source length band.")
-        require(not llm_layer._refine_concrete_details(candidate) - supported_details, "Draft added concrete details.")
+        require(not llm_layer._refine_concrete_details(candidate, relative_to=facts), "Draft added concrete details.")
         require(not re.search(r"\[[^\[\]\n]+\]", candidate), "Draft contains a placeholder.")
 
     rows = [baseline, *(measurement(f"c{i}", text) for i, text in enumerate(candidates, 1))]

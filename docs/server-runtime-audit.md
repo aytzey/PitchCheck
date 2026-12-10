@@ -470,7 +470,9 @@ Etki: yeniden açılıştan sonra bizim servis kendiliğinden ayağa kalktı ve 
 
 Koşu boyunca GPU gücü en çok 267 W, yük altındaki ortalaması 233 W, sıcaklık en çok 68 °C oldu; kullanımın %50'yi aştığı süre toplam 40 saniyedir.
 
-**Okuma.** Süre, geçiş sayısı ve bellek tepesi düştü. Fark için önceden konan eşik, aynı metnin eski yolla iki ölçümü arasındaki bağıl L2 farkıydı (0,001–0,005). On beş metnin sekizinde aşıldı (en çok 0,0149) ve fark uzunlukla büyüyor; bu yüzden değişiklik paylaşımlı sunucuda canlıya alınmadı. Farkın BF16 yuvarlamasından mı, bir eşdeğerlik hatasından mı geldiği FP32 karşılaştırmasıyla ayrılacak (tek yönlü modelde beklenen fark yuvarlama düzeyidir). Puan düzeyindeki etki ölçülmedi.
+**Okuma.** Süre, geçiş sayısı ve bellek tepesi düştü. Fark için önceden konan eşik, aynı metnin eski yolla iki ölçümü arasındaki bağıl L2 farkıydı (0,001–0,005). On beş metnin sekizinde aşıldı (en çok 0,0149) ve fark uzunlukla büyüyor; bu yüzden değişiklik paylaşımlı sunucuda canlıya alınmadı. Puan düzeyindeki etki ölçülmedi.
+
+**FP32 sonucu (Modal L4, aynı on beş metin).** Metin kodlayıcı FP32 yüklenince (TF32 kapalı) iki yol arasındaki fark en çok 2,5 × 10⁻⁶ (tahmin) ve 2,1 × 10⁻⁶ (özellik) oldu; aynı karttaki BF16 koşusunda 8,5 × 10⁻³ ve 1,1 × 10⁻². Fark BF16 yuvarlamasının farklı çekirdek ve parti biçimlerinde farklı sonuç vermesidir; tek geçiş eşdeğerdir ve Modal kurulumunda varsayılan olarak açıktır. Ölçüm betiği ve sonuçlar yerelde (`.context/modal/parity*`).
 
 ### Kalite kanıtı ve yazım modeli kararı
 
@@ -494,6 +496,44 @@ Sınırlar: vakalar sentetiktir, hakem tek bir modeldir, örneklem küçüktür.
 
 ### Bu bilgisayardaki kurulum ve açık kalanlar
 
-Claude Code'da (kullanıcı kapsamı) ve Codex'te `pitch` adlı MCP sunucusu kayıtlıdır; belirteç yerel bir dosyadadır ve Git'e girmez. Yeni belirteç sunucuda `docker exec pitchserver_tribe python3 -m tribe_service.auth token add <ad>` ile üretilir.
+Claude Code'da (kullanıcı kapsamı) ve Codex'te `pitch` adlı MCP sunucusu kayıtlıdır; belirteç yerel bir dosyadadır ve Git'e girmez. Aşağıdaki taşımadan sonra yeni belirteç, servis uyanıkken `modal container exec <konteyner> -- python3 -m tribe_service.auth token add <ad>` ile üretilir (konteyner kimliği `modal container list`).
 
 Açık kalanlar: 16.48 kesintisinin nedeni ve buna bağlı uzunluk sınırı; eski OpenRouter anahtarının panelden iptali (sahibin işi; sunucudaki eski yedek ve geri dönüş dosyaları onu hâlâ içerir); GPU'nun yedi günlük boşluk oranının 17 Aralık'tan sonra `/health` içinden okunması (plan belgesi, T-1); model boşaltılmışken de süreçte kalan yaklaşık 260 MiB GPU belleği.
+
+## Modal'a taşıma ve paylaşımlı sunucudan çıkış — 10 Aralık 2026
+
+Sahibin kararı: servis paylaşımlı GPU sunucusundan çıkıp kullandıkça ödenen bir GPU'ya taşınır, sunucudaki bütün izleri silinir. Seçilen yer Modal'dır: boşta ücret yoktur, Starter planın aylık 30 $ kredisi tahmini kullanımı karşılar.
+
+### Kurulum
+
+- **Tanım:** `deploy/modal_app.py`. Üretimin sabit özetli taban imajı ve bu depodaki `tribe_service`; tek konteyner (iş kuyruğu ve GPU hakemi süreç içinde olduğu için), son istekten 300 saniye sonra kapanır. GPU sırası L4, bulunamazsa A10: ilk gün L4 bir kez iki dakikadan uzun süre bulunamadı.
+- **Kalıcı birimler:** `pitchserver-models` (TRIBE v2, Llama-3.2-3B, Hermes önbelleği) ve `pitchserver-auth` (hesap ve ajan belirteçleri; eski sunucudaki dosyanın kopyası).
+- **Gizli ayar:** `pitchserver-runtime` (OpenRouter anahtarı, model kimlikleri, giriş bilgisi, oturum süresi, `TRIBE_TEXT_MODEL`, mesaj üst sınırı).
+- **Metin kodlayıcı:** canlı servis Hermes'i değil `meta-llama/Llama-3.2-3B`'yi kullanıyordu ve bu depo izinle iniyor. İki ağırlık dosyası izinsiz `unsloth/Llama-3.2-3B` yansısından alındı; SHA-256 değerleri Meta deposunun yayımladıklarıyla aynıdır. Ayar ve sözlük dosyaları yansıda farklı olduğu için eski sunucunun önbelleğinden taşındı ve git blob SHA-1 değerleriyle doğrulandı. Birim kaybolursa bu dosyalar için Meta deposuna izinli bir Hugging Face hesabı gerekir.
+- **Adres:** `https://aytzey--pitchserver-web.us-east.modal.run` (REST, `/mcp`, `/health`). README, masaüstü, web ve Expo istemcilerinin varsayılanları, Taskfulight iOS istemcisi ve bu bilgisayardaki `pitch` kayıtları buraya çevrildi.
+- **Ücret güvencesi:** kredi dışı harcama sınırı 0 $. Kredi biterse işler durur, karttan çekim olmaz. Birim depolaması aylık 1 TiB'a kadar ücretsizdir. İlk günün bütün doğrulamaları 24 L4 dakikası tuttu.
+
+### Doğrulama
+
+| Ölçüm | Sonuç |
+|---|---|
+| Uyanma (`/health`) | İlk kurulumda 24 sn; imaj önbellekteyken 7 sn |
+| Kısa Türkçe metin, MCP `pitch_score` (rapor dahil) | Uykudan, model yükleme dahil 61 sn; sıcak konteynerde 27 sn |
+| Tek geçiş, L4 | 425 kelime 2,67 sn (eski yol 43,2 sn), 621 kelime 3,78 sn |
+| On iki vaka (`.context/eval/modal-1`) | a–f eşiklerinin hepsi geçti; puan medyanı 15,4 sn / en uzun 25,5 sn; güçlendirme medyanı 16,2 sn / en uzun 86,7 sn |
+| 1.000 kelime (6.401 karakter) | Çözümleme 66,6 sn, tahmin 23,0 sn |
+| 1.150 kelime (7.534 karakter) | Çözümleme 63,6 sn, tahmin 40,7 sn, tepe rezerve 8,19 GiB |
+
+En uzun güçlendirme (`tr-disliked-invitation`, 86,7 sn) dil modeli adımında geçti; 90 saniyelik eşiğin 3,3 saniye altındadır. Uzun metinlerde tahmin süresi tek geçişe rağmen hızla büyüyor: her kelimenin bağlamı eşdeğerlik denetimi ve önek sayımı için yeniden belirteçlere ayrılıyor ve bu iş işlemcide kelime sayısının karesiyle büyüyor. Mesaj üst sınırı bu yüzden 30.000 değil 8.000 karakterdir (yaklaşık 1.150 kelime; bağlam penceresi 1.024 kelime).
+
+### Paylaşımlı sunucudan çıkış
+
+Silinenler: `pitchserver_tribe` konteyneri, eski web uygulaması ve onun modeli (`pitchscore_web`, `pitchscore_tribe`; `pitch.machinity.ai`), `pitchscore_internal` ağı, bu projeye ait 38 imaj, 13,9 GB'lık proje klasörü (model önbelleği, ayar ve giriş dosyaları, sürüm, denetim ve ölçüm klasörleri) ve sunucuda Nisan'da açılmış bir Claude oturumunun bağlantı kayıtları. Silmeden sonra çalışan konteyner sayısı 241'den 238'e indi; proje adını taşıyan dosya kalmadı.
+
+Korunanlar: ayrı ürün isthisviral (eski `pitchscore_tribe` onun model önbelleğini bağlıyordu; o klasöre dokunulmadı), Traefik, ortak ağ, ortak sertifika deposu (eski adrese ait sertifika süresi dolunca geçersizleşir) ve Docker'ın ortak derleme önbelleği.
+
+Bu belgede eski sunucuya verilen yollar (`/home/dkmserver/...`, `audit-*`, `encoder-ab-*`, `releases/*`) artık yoktur. Sır içermeyen küçük kayıtlar (817 dosya, 16,8 MB) silmeden önce yerele alındı ve sağlama toplamlarıyla doğrulandı (`.context/dkmserver-archive/`, Git dışı).
+
+Silme betiğinin son karşılaştırması durdu: başka 37 konteynerin yapılandırma özeti değişmiş göründü. Durum, çıkış kodu, saat, yeniden başlama ve sağlık alanlarının hiçbiri değişmemişti. Özetin değişmesi, Docker'ın bağlama listesini her okumada başka sırayla vermesinden kaynaklanıyordu: hiçbir şeye dokunmadan yapılan altı okumada 29 konteynerin özeti kendiliğinden değişti, liste sıralanınca hiçbiri değişmedi.
+
+Açık kalanlar: Cloudflare'da `pitchserver.machinity.ai` ve `pitch.machinity.ai` kayıtlarının silinmesi (sahip); eski OpenRouter anahtarının panelden iptali (sahip); Taskfulight'ın Borsa ekranı hâlâ eski adresi kullanıyor (o adres Borsa için taşımadan önce de 404 dönüyordu); uzun metinde karesel belirteçleme. Paylaşım kalmadığı için GPU hakeminin yedi günlük boşluk ölçümü (plan belgesi, T-1) ve 16.48 kesintisine bağlı uzunluk sınırı konusu kapanmıştır; kesintinin nedeni ise sunucunun sorunudur ve bu projenin dışında kalır.

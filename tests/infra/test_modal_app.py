@@ -27,7 +27,7 @@ def test_modal_web_wiring(monkeypatch):
     (web_options,) = (
         call.kwargs for call in register.call_args_list if call.kwargs.get("image") is modal_app.web_image
     )
-    assert web_options["gpu"] == "L4"
+    assert web_options["gpu"] == ["L4", "A10"]
     assert web_options["max_containers"] == 1
     assert {path: repr(volume) for path, volume in web_options["volumes"].items()} == {
         "/models": "modal.Volume.from_name('pitchserver-models')",

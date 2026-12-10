@@ -64,7 +64,8 @@ SERVICE_ENV = {
     volumes={"/models": models, "/auth": auth},
     secrets=[runtime_secret],
     env=SERVICE_ENV,
-    gpu=os.getenv("PITCHSERVER_MODAL_GPU", "L4"),
+    # Ordered fallbacks: L4 capacity runs out at times; A10 also has bfloat16.
+    gpu=os.getenv("PITCHSERVER_MODAL_GPU", "L4,A10").split(","),
     cpu=2.0,
     memory=10 * 1024,
     min_containers=0,

@@ -173,7 +173,7 @@ modal deploy --strategy recreate deploy/modal_app.py
 
 Run `fetch_models` once to populate the persistent model cache for offline serving. Modal prints the HTTPS URL for `web` after deployment. Use `--strategy recreate` on updates to keep a single writer for the auth Volume.
 
-Set `PITCHSERVER_MODAL_GPU` (default `L4`, requires bfloat16 support) and `PITCHSERVER_MODAL_SCALEDOWN` (default `300` seconds) in your shell before deploying to override the defaults. The first request after scale-to-zero waits for the container to start. The first scoring request also waits for the cached weights to load onto the GPU. Modal bills for startup and the idle window. Login sessions and MCP jobs live in memory and reset when the container stops.
+Set `PITCHSERVER_MODAL_GPU` (comma-separated, tried in order; default `L4,A10`, each needs bfloat16 support) and `PITCHSERVER_MODAL_SCALEDOWN` (default `300` seconds) in your shell before deploying to override the defaults. The first request after scale-to-zero waits for the container to start. The first scoring request also waits for the cached weights to load onto the GPU. Modal bills for startup and the idle window. Login sessions and MCP jobs live in memory and reset when the container stops.
 
 ### Mobile App (Expo, iOS-first, TestFlight-ready)
 

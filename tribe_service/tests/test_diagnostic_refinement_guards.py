@@ -79,8 +79,8 @@ def test_refine_context_floor_cannot_be_bought_with_neural_utility(monkeypatch, 
         reviews.append({"id": name, "supported": original_eligible if name == "original" else True,
                         "intent_preserved": True, "recipient_respected": True, "voice_preserved": True, "issues": [],
                         "context_fit": {key: context for key in llm_layer.CONTEXT_FIT_KEYS}})
-    monkeypatch.setattr(llm_layer, "_jev_refinement_reviews", lambda *args: (reviews, "offline", {"choice": "c1"}))
-    monkeypatch.setattr(llm_layer, "_post_refine_chat", lambda *args, **kwargs: json.dumps({"evaluations": reviews}))
+    monkeypatch.setattr(llm_layer, "_jev_refinement_reviews", lambda *args: (reviews, {"choice": "c1"}, {"served_model": "offline"}))
+    monkeypatch.setattr(llm_layer, "_review_refinements", lambda *args: (reviews, None, {"served_model": "offline"}))
     result = {"model": "offline", **({"decision_strategy": {"creative_brief": {}}} if jev else {})}
     selected = llm_layer.select_tribe_refinement(message, "A buyer reviewing the comparison", "email", [], result, rows)
     guidance = selected["tribe_guidance"]
@@ -111,35 +111,34 @@ def test_signed_evidence_has_no_legacy_absolute_localization_or_directives(monke
     direct_prompt = llm_layer._build_user_prompt(message, "A buyer", "email", {}, fmri_summary=baseline)
     assert "100.000" not in direct_prompt
     assert "signed_cortical_patterns_v1" in direct_prompt
+    from tribe_service.tests.test_llm_layer import BUSINESS_PLAN, _mock_openrouter_response, stub_plan, writer_output
+
+    monkeypatch.setattr(llm_layer, "OPENROUTER_API_KEY", "offline-test-key")
     captured = []
-    def decisions(state, questions):
-        captured.append(state)
-        choices = {"relationship": "business", "objection": "relevance", "angle": "evidence", "tone": "professional",
-                   "repair": "proof", "move": "concrete_value", "repair_target": "whole"}
-        return {"model": "offline", "answers": {name: {"choice": choices[name], "confidence": .9} for name in questions}}
-    monkeypatch.setattr(llm_layer, "_post_jev_decisions", decisions)
-    plan = llm_layer.plan_tribe_refinement(message, "A buyer", "email", baseline)
+    with stub_plan(BUSINESS_PLAN, captured):
+        plan = llm_layer.plan_tribe_refinement(message, "A buyer", "email", baseline)
     assert plan["localized_trace"] is None
     assert "baseline_windows" not in plan["structural_hypothesis"]
-    assert "temporal_trace" not in captured[0]["baseline"]
+    assert "temporal_trace" not in captured[0][1]["baseline"]
     assert plan["structural_hypothesis"]["objective"] == plan["creative_brief"]["candidate_interventions"][0]["target_feature"]
-    monkeypatch.setattr(llm_layer, "OPENROUTER_API_KEY", "offline-test-key")
     calls = []
-    def writer(system, prompt, model, temperature, **kwargs):
-        calls.append(kwargs)
+    async def writer(self, url, **kwargs):
+        payload = kwargs["json"]
+        calls.append(payload)
+        prompt = payload["messages"][1]["content"]
         assert "baseline_windows" not in prompt
         assert "temporal_trace" not in prompt
         assert "100.000" not in prompt
         assert '"objective": "' + plan["structural_hypothesis"]["objective"] + '"' in prompt
         assert "80–120%" in prompt
         assert "controlled_interventions" in prompt
-        return json.dumps({"drafts": [
+        return _mock_openrouter_response(json.dumps(writer_output(drafts=[
             {"anchor": "Opening reason", "idea": "Keep the supplied reason first", "message": "Opening reason. The existing supplied benefit supports the original request."},
             {"anchor": "Existing supplied benefit", "idea": "Connect the supplied benefit to the request", "message": "The existing supplied benefit supports the original request. Opening reason."},
-            {"anchor": "The original request", "idea": "Keep the original scope", "message": "The original request. Opening reason and the existing supplied benefit."}]})
-    monkeypatch.setattr(llm_layer, "_post_refine_chat", writer)
+            {"anchor": "The original request", "idea": "Keep the original scope", "message": "The original request. Opening reason and the existing supplied benefit."}])))
+    monkeypatch.setattr(llm_layer.httpx.AsyncClient, "post", writer)
     drafts = llm_layer.refine_pitch_message(message, "A buyer", "email", decision_strategy=plan, force_rewrite=True)
-    assert len(calls) == 1 and calls[0]["single_pass"] is True
+    assert len(calls) == 1 and calls[0]["response_format"]["json_schema"]["strict"] is True
     assert len(drafts["candidates"]) == 3
     assert drafts["writer_call"]["draft_plans"][0]["intervention"]["target_feature"] == plan["structural_hypothesis"]["objective"]
 

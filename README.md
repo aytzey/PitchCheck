@@ -96,7 +96,7 @@ The final score is calibrated from these signals through five TRIBE-derived neur
 
 ### 3. Neural Output → LLM Interpretation
 
-The raw signals and prediction summary go to an evaluator LLM (Claude Sonnet by default) via [OpenRouter](https://openrouter.ai), along with the recipient persona, channel norms for the selected platform, and a segment map that ties each temporal-trace segment to the approximate sentence of the pitch it covers. Rewrites are produced by a separate refiner model (DeepSeek V4 Pro by default); both are OpenRouter model ids and fully swappable, with first-class handling for reasoning models (`<think>` stripping, `reasoning.effort` hints, JSON-mode fallback).
+The raw signals and prediction summary go to the report model alongside the recipient persona, channel norms, and a map from temporal-trace segments to approximate text spans. The report, refinement plan, draft writer, and editor use Claude Haiku 5.5 by default. Each step requests structured JSON through the Anthropic provider. [OpenRouter](https://openrouter.ai)
 
 Before the LLM sees anything, a deterministic **neural × research synthesis** layer does the heavy interpretive lifting from the TRIBE output so the LLM mostly verbalizes and rewrites rather than guesses:
 
@@ -266,30 +266,32 @@ cargo test --manifest-path src-tauri/Cargo.toml
 | Variable | Default | What it does |
 |----------|---------|--------------|
 | `OPENROUTER_API_KEY` | — | Turns on LLM verdicts and rewrites |
-| `OPENROUTER_MODEL` | `google/gemini-3.8-flash` | High-quality model for interpreting neural output |
-| `OPENROUTER_REFINER_MODEL` | `google/gemini-3.8-flash` | Which model writes rewrite drafts for requests without `jevStrategy` |
-| `OPENROUTER_REFINE_CRITIC_PASS` | `1` | Second LLM pass that critiques the rewrite against a persuasion checklist and returns a strictly better final version |
-| `OPENROUTER_REASONING_EFFORT` | — | Optional reasoning-effort hint for reasoning-capable models (DeepSeek V4: `high`/`xhigh`); dropped automatically when a provider rejects it |
+| `OPENROUTER_MODEL` | `anthropic/claude-haiku-5.5` | Interprets the neural report |
+| `OPENROUTER_REFINER_MODEL` | `anthropic/claude-haiku-5.5` | Writes the three rewrite drafts |
+| `OPENROUTER_DECISION_MODEL` | `anthropic/claude-haiku-5.5` | Plans refinements and reviews measured candidates |
+| `OPENROUTER_REASONING_EFFORT` | — | Optional reasoning effort. Empty uses the provider default. |
+| `OPENROUTER_MAX_RETRIES` | `2` | Retry limit for transient OpenRouter failures. Invalid output gets one retry. |
 | `PITCHCHECK_SEMANTIC_BLEND_WEIGHT` | `0.55` | Base share of the final score carried by the band-clamped context-fit read; grows automatically as TRIBE prediction quality drops (0 = neural-only) |
-| `OPENROUTER_TIMEOUT_SECONDS` | `60` | LLM request timeout |
+| `OPENROUTER_TIMEOUT_SECONDS` | `60` | Timeout per OpenRouter attempt, within a 175-second step budget |
 | `TRIBE_DEVICE` | `cuda` | `cuda`, `cpu`, or `auto` |
 | `TRIBE_TEXT_DEVICE` | `auto` | Device for the 3B text feature model |
 | `TRIBE_ALLOW_MOCK` | `0` | Deterministic mock for tests |
 | `TRIBE_PREDICTION_CACHE_SIZE` | `8` | In-memory LRU cache for repeated TRIBE text predictions |
 | `TRIBE_SCORE_TIMEOUT_SECONDS` | `900` | Timeout (first run downloads ~8GB of weights) |
 
-Requests with `jevStrategy: true` use one `z-ai/glm-5.3-flash` writer call after Jev's
-decision, regardless of the client's `openRouterModel`. GLM requests prefer
-Baseten FP8 (`baseten/fp8`), Fireworks (`fireworks`) and CoreWeave (`coreweave/nvfp4`),
-in that order. When upstream capacity is unavailable, OpenRouter can use another
-provider of the same model that supports the requested parameters; latency may
-increase. The Jev writer sends one request without application retries or
-regeneration. It uses low reasoning and excludes reasoning text. Both refine
-writer paths scale their completion allowance with the source length for three
-complete JSON drafts, from 1,536 tokens up to 65,536 tokens. Explicit
-GLM analysis requests default to low reasoning and cap completion at 4,096 tokens.
-Refine responses include the served model and provider in `writer_call` when the
-provider returns them; `model` uses the served model when available.
+All LLM steps use OpenRouter chat completions routed only to Anthropic with strict
+JSON schemas. Configure the Anthropic BYOK integration in OpenRouter to use your
+own Anthropic key. The server selects each model from its environment. The
+`openRouterModel` request field is accepted for client compatibility. Requests
+with `jevStrategy: true` still use the measured baseline to plan the writer's
+instructions and let the editor break an exact selection tie.
+
+The completion budget allows for both thinking and JSON output. The writer's
+budget scales with the source length up to 65,536 tokens. A failed report falls
+back to neural-only scoring and exposes the reason in `robustness.llm_failure_reason`.
+Refinement requires generated, measured, and reviewed candidates before it can
+return a rewrite. Call metadata in the report and refinement responses includes
+the served model, provider, usage, BYOK status, and cost when OpenRouter returns them.
 
 Each rewrite preserves the original meaning, supporting details and paragraph
 coverage while actively rewriting its phrasing and organization, targeting

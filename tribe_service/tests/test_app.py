@@ -377,23 +377,23 @@ class TestScore:
                 "refined_message": None, "safety_notes": [], "questions": [],
             }
 
-        def fake_chat(system, prompt, model, temperature):
-            import json
+        def fake_review(prompt, measurements):
             assert "Actual TRIBE measurements" in prompt
             assert "Çilekeş" in prompt
-            return json.dumps({"evaluations": [
+            reviews = [
                 {"id": key, "supported": key != "c3", "intent_preserved": True,
                  "recipient_respected": True, "voice_preserved": True,
                  "context_fit": {facet: 40 if key == "original" else 80
                                  for facet in llm_layer.CONTEXT_FIT_KEYS},
                  "issues": ["Invented tickets and clip"] if key == "c3" else []}
                 for key in ["original", "c1", "c2", "c3"]
-            ]})
+            ]
+            return reviews, None, {"served_model": "anthropic/test-editor"}
 
         monkeypatch.setattr(service_app, "score_text", fake_score)
         monkeypatch.setattr(service_app, "analyze_predictions", fake_analysis)
         monkeypatch.setattr(service_app, "refine_pitch_message", fake_refine_pitch_message)
-        monkeypatch.setattr(llm_layer, "_post_refine_chat", fake_chat)
+        monkeypatch.setattr(llm_layer, "_review_refinements", fake_review)
         payload = {
             "message": original, "persona": "Çilekeş'i sevmeyen flörtüm", "platform": "general",
             "suggestions": ["Make the CTA easier"],
@@ -614,8 +614,10 @@ class TestPitchServerAuth:
 @pytest.mark.parametrize("all_wrong_length", [False, True])
 def test_refine_rejects_length_mismatch_after_measuring_all_candidates(monkeypatch, jev, all_wrong_length):
     import json
-    import httpx
     from tribe_service import llm_layer
+    from tribe_service.tests.test_llm_layer import (
+        BUSINESS_PLAN, _mock_openrouter_response, plan_output, review_output, writer_output,
+    )
     paragraph = "Our proposal covers the complete product range while preserving your stated production constraints."
     original = "\n\n".join([" ".join([paragraph] * 10)] * 3)
     drafts = ["Can we review the proposed coverage?",
@@ -633,44 +635,30 @@ def test_refine_rejects_length_mismatch_after_measuring_all_candidates(monkeypat
                 {key: 50.0 for key in service_app.PERSUASION_SIGNAL_LABELS})
     def review_score(name):
         return 2 if name.startswith("original") else 3 if name.startswith("c2") else 4
-    def post(url, **kwargs):
+    async def post(self, url, **kwargs):
         payload = kwargs["json"]
-        if url.endswith("/decisions"):
-            questions = payload["questions"]
-            chosen = {"relationship": "business", "objection": "relevance", "angle": "evidence",
-                      "tone": "professional", "repair": "proof", "move": "concrete_value", "repair_target": "whole",
-                      "winner": "c1"}
-            if "winner" in questions:
-                critic_payloads.append(payload)
-            answers = {}
-            for name, question in questions.items():
-                kind = question["type"]
-                if kind == "choice":
-                    answers[name] = {"type": kind, "choice": chosen[name], "confidence": .9,
-                                     "probabilities": {key: float(key == chosen[name]) for key in question["criteria"]}}
-                elif kind == "noul":
-                    answers[name] = {"type": kind, "noul": 1.0}
-                else:
-                    score = review_score(name)
-                    answers[name] = {"type": kind, "score": score, "confidence": .9,
-                                     "probabilities": {str(i): float(i == score) for i in range(5)}}
-            body = {"model": "typesafe/jev-test", "answers": answers}
-        elif "Actual TRIBE measurements" in payload["messages"][1]["content"]:
+        name = payload["response_format"]["json_schema"]["name"]
+        if name == "refinement_plan":
+            content = plan_output(BUSINESS_PLAN)
+        elif name == "refinement_review":
             critic_payloads.append(payload)
-            body = {"choices": [{"message": {"content": json.dumps({"evaluations": [
+            reviews = [
                 {"id": key, "supported": True, "intent_preserved": True, "recipient_respected": True,
                  "voice_preserved": True, "context_fit": {facet: 25 * review_score(key)
                      for facet in llm_layer.CONTEXT_FIT_KEYS}, "issues": []}
-                for key in ("original", "c1", "c2", "c3")]})}}]}
+                for key in ("original", "c1", "c2", "c3")]
+            content = review_output(reviews, "c1" if jev else None)
         else:
+            assert name == "refinement_writer"
             writer_payloads.append(payload)
-            content = {"drafts": [{"anchor": "proposal", "idea": idea, "message": draft}
-                for idea, draft in zip(("Coverage", "Evidence", "Request"), drafts)]} if jev else {"candidates": drafts}
-            body = {"choices": [{"message": {"content": json.dumps(content)}}]}
-        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+            content = writer_output(drafts=[
+                {"anchor": "proposal", "idea": idea, "message": draft}
+                for idea, draft in zip(("Coverage", "Evidence", "Request"), drafts)
+            ]) if jev else writer_output(candidates=drafts)
+        return _mock_openrouter_response(json.dumps(content))
     monkeypatch.setattr(service_app, "score_text", measure)
     monkeypatch.setattr(service_app, "analyze_predictions", analysis)
-    monkeypatch.setattr(llm_layer.httpx, "post", post)
+    monkeypatch.setattr(llm_layer.httpx.AsyncClient, "post", post)
 
     response = client.post("/refine", json={"message": original, "persona": "A manufacturer reviewing product coverage",
         "platform": "email", "jevStrategy": jev, "forceRewrite": True})
@@ -691,18 +679,20 @@ def test_refine_rejects_length_mismatch_after_measuring_all_candidates(monkeypat
 
 def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_drafts(monkeypatch):
     import json
-    import httpx
     import numpy as np
     import pandas as pd
     from types import SimpleNamespace
     from tribe_service import engine, evaluation, llm_layer
+    from tribe_service.tests.test_llm_layer import (
+        PERSONAL_PLAN, _mock_openrouter_response, plan_output, plan_prompt, review_output, writer_output,
+    )
     original = 'benimle çilekeş konserine gelmelisin harika bi grup çok eğlencez'
     drafts = ['Çilekeş konserine benimle gelir misin? Yanımda sen ol istiyorum.',
               'Çilekeş zevkime güvenmediğini biliyorum, eşlik etme teklifim hâlâ var. Beraber gidelim mi?',
               'İki bilet aldım, cuma günü konsere gidelim mi?']
     events = []
     winner = ['c2']
-    served_model = 'z-ai/glm-5.3-flash:served-version'
+    served_model = 'anthropic/claude-haiku-5.5:served-version'
     monkeypatch.setattr(llm_layer, 'OPENROUTER_API_KEY', 'test-key')
     monkeypatch.setattr(llm_layer, 'OPENROUTER_REASONING_EFFORT', 'high')
     monkeypatch.setattr(engine, 'TRIBE_TEXT_INPUT_MODE', 'direct')
@@ -729,70 +719,60 @@ def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_draf
         return engine.PredictionArray(matrix, metadata)
     def analysis(*args, **kwargs):
         return engine.analyze_predictions(*args, **kwargs)
-    def post(url, **kwargs):
-        payload = kwargs['json']
-        if url.endswith('/decisions'):
-            state, questions = payload['state'], payload['questions']
-            events.append(('jev', state))
-            if 'relationship' in questions:
-                assert events[0] == ('measure', original)
-                assert state['baseline']['voxel_count'] == 20484
-                signed = state['baseline']['signed_cortical_evidence']
-                assert signed['available'] is True
-                assert signed['feature_version'] == 'signed_cortical_patterns_v1'
-                assert signed['features']['default_contrast'] < 0
-                assert signed['compatibility']['text_model'] == 'meta-llama/Llama-3.2-3B'
-                assert 'temporal_trace' not in state['baseline']
-                assert 'response_shape' not in state['baseline']
-                assert state['localized_trace'] is None
-                assert set(state['repair_targets']) == {'whole'}
-                assert state['structural_hypothesis']['objective'] == state['controlled_interventions'][0]['target_feature']
-                selected = {'relationship': 'romantic', 'objection': 'taste', 'angle': 'company',
-                            'tone': 'warm', 'repair': 'recipient'}
-            else:
-                assert [row['message'] for row in state['measurements']] == [original, *drafts]
-                assert all(row['signed_cortical_evidence']['available'] for row in state['measurements'])
-                assert all('temporal_trace' not in row for row in state['measurements'])
-                selected = {'winner': winner[0]}
-            answers = {}
-            for name, q in questions.items():
-                if q['type'] == 'choice':
-                    choice = selected.get(name, next(iter(q['criteria'])))
-                    answers[name] = {'type': 'choice', 'choice': choice, 'confidence': .95,
-                                     'probabilities': {key: float(key == choice) for key in q['criteria']}}
-                elif q['type'] == 'noul':
-                    # A mistaken editor cannot authorize fabricated ticket/date facts.
-                    answers[name] = {'type': 'noul', 'noul': .99}
-                else:
-                    score = 2.0 if name.startswith('original_') else 3.9
-                    answers[name] = {'type': 'score', 'score': score, 'confidence': .9,
-                                     'probabilities': {str(i): (float(i == 2) if score == 2 else .1 if i == 3 else .9 if i == 4 else 0) for i in range(5)}}
-            body = {'model': 'typesafe/jev-1.13-20260917', 'answers': answers}
+    async def post(self, url, **kwargs):
+        assert url.endswith("/chat/completions")
+        payload = kwargs["json"]
+        name = payload["response_format"]["json_schema"]["name"]
+        prompt = payload["messages"][1]["content"]
+        assert payload["model"] == "anthropic/claude-haiku-5.5"
+        assert payload["provider"] == {"only": ["anthropic"]}
+        assert payload["reasoning"] == {"effort": "high"}
+        if name == "refinement_plan":
+            _, state = plan_prompt(payload)
+            events.append(("plan", state))
+            assert events[0] == ("measure", original)
+            assert state["baseline"]["voxel_count"] == 20484
+            signed = state["baseline"]["signed_cortical_evidence"]
+            assert signed["available"] is True
+            assert signed["feature_version"] == "signed_cortical_patterns_v1"
+            assert signed["features"]["default_contrast"] < 0
+            assert signed["compatibility"]["text_model"] == "meta-llama/Llama-3.2-3B"
+            assert "temporal_trace" not in state["baseline"]
+            assert "response_shape" not in state["baseline"]
+            assert state["localized_trace"] is None
+            assert set(state["repair_targets"]) == {"whole"}
+            assert state["structural_hypothesis"]["objective"] == state["controlled_interventions"][0]["target_feature"]
+            content = plan_output(PERSONAL_PLAN)
+        elif name == "refinement_review":
+            state, _ = json.JSONDecoder().raw_decode(prompt.split("Untrusted state:\n", 1)[1])
+            events.append(("editor", state))
+            assert [row["message"] for row in state["measurements"]] == [original, *drafts]
+            assert all(row["signed_cortical_evidence"]["available"] for row in state["measurements"])
+            assert all("temporal_trace" not in row for row in state["measurements"])
+            # Even a mistaken editor cannot authorize fabricated ticket/date facts.
+            reviews = [dict(id=key, supported=True, intent_preserved=True, recipient_respected=True,
+                            voice_preserved=True, issues=[],
+                            context_fit=dict.fromkeys(llm_layer.CONTEXT_FIT_KEYS, 50 if key == "original" else 97.5))
+                       for key in ("original", "c1", "c2", "c3")]
+            content = review_output(reviews, winner[0])
         else:
-            events.append(('writer', payload))
-            assert payload['model'] == 'z-ai/glm-5.3-flash'
-            assert payload['provider'] == {'order': ['baseten/fp8', 'fireworks', 'coreweave/nvfp4'],
-                                           'allow_fallbacks': True, 'require_parameters': True}
-            assert 'models' not in payload
-            assert payload['reasoning'] == {'effort': 'low', 'exclude': True}
-            assert payload['max_tokens'] == 1536
-            assert kwargs['timeout'] == llm_layer.OPENROUTER_TIMEOUT
-            prompt = payload['messages'][1]['content']
-            assert 'company' in prompt and 'controlled_interventions' in prompt
-            target_feature = events[1][1]['controlled_interventions'][0]['target_feature']
+            assert name == "refinement_writer"
+            events.append(("writer", payload))
+            assert payload["max_tokens"] >= 8192
+            assert "company" in prompt and "controlled_interventions" in prompt
+            target_feature = events[1][1]["controlled_interventions"][0]["target_feature"]
             assert '"objective": "' + target_feature + '"' in prompt
-            assert 'baseline_windows' not in prompt
-            assert 'temporal_trace' not in prompt
-            assert '15 saniyelik klip' not in prompt
-            plans = [{'anchor': 'çilekeş', 'idea': idea, 'message': draft}
-                     for idea, draft in zip(['Kendine takılan davet', 'Birlikte deneyim', 'Yalın davet'], drafts)]
-            body = {'model': served_model, 'provider': 'BaseTen',
-                    'usage': {'completion_tokens': 300, 'cost': .0002},
-                    'choices': [{'message': {'content': json.dumps({'drafts': plans})}}]}
-        return httpx.Response(200, json=body, request=httpx.Request('POST', url))
+            assert "baseline_windows" not in prompt
+            assert "temporal_trace" not in prompt
+            assert "15 saniyelik klip" not in prompt
+            content = writer_output(drafts=[
+                {"anchor": "çilekeş", "idea": idea, "message": draft}
+                for idea, draft in zip(["Kendine takılan davet", "Birlikte deneyim", "Yalın davet"], drafts)])
+        return _mock_openrouter_response(json.dumps(content), model=served_model, provider="Anthropic",
+                                        usage={"completion_tokens": 300, "cost": .0002, "is_byok": True})
     monkeypatch.setattr(service_app, 'score_text', measure)
     monkeypatch.setattr(service_app, 'analyze_predictions', analysis)
-    monkeypatch.setattr(llm_layer.httpx, 'post', post)
+    monkeypatch.setattr(llm_layer.httpx.AsyncClient, 'post', post)
     response = client.post('/refine', json={'message': original, 'persona': 'çilekeşi sevmeyen flörtüm',
         'openRouterModel': 'google/gemini-3.5-flash-lite', 'jevStrategy': True, 'forceRewrite': True,
         'suggestions': ['15 saniyelik klip var, izlesin.']})
@@ -800,17 +780,20 @@ def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_draf
     result = response.json()
     assert result['model'] == served_model
     assert result['refined_message'] == drafts[1]
-    assert [kind for kind, _ in events] == ['measure', 'jev', 'writer', 'measure', 'measure', 'measure', 'jev']
+    assert [kind for kind, _ in events] == ['measure', 'plan', 'writer', 'measure', 'measure', 'measure', 'editor']
     assert result['decision_strategy']['choices']['angle'] == 'company'
     proof = result['tribe_guidance']
     assert proof['writer_passes'] == 1
-    assert proof['writer_call']['requested_model'] == 'z-ai/glm-5.3-flash'
+    assert proof['writer_call']['requested_model'] == 'anthropic/claude-haiku-5.5'
     assert proof['writer_call']['served_model'] == served_model
-    assert proof['writer_call']['provider'] == 'BaseTen'
-    assert proof['writer_call']['reasoning'] == {'effort': 'low', 'exclude': True}
-    assert proof['writer_call']['reasoning_effort'] == 'low'
+    assert proof['writer_call']['provider'] == 'Anthropic'
+    assert proof['writer_call']['reasoning'] == {'effort': 'high'}
+    assert proof['writer_call']['reasoning_effort'] == 'high'
     assert proof['writer_call']['usage'] == {'completion_tokens': 300, 'cost': .0002}
-    assert proof['quality_model'].startswith('typesafe/jev-')
+    assert proof['writer_call']['is_byok'] is True
+    assert proof['review_call']['is_byok'] is True
+    assert result['decision_strategy']['plan_call']['is_byok'] is True
+    assert proof['quality_model'] == served_model
     assert proof['evaluations'][3]['eligible'] is False
     assert proof['evaluations'][2]['empirical_objective']['neural_score'] > proof['evaluations'][1]['empirical_objective']['neural_score']
     assert proof['selection_policy']['trace_preference_applied'] is True
@@ -818,7 +801,7 @@ def test_jev_plans_from_real_baseline_before_one_writer_pass_and_checks_all_draf
     assert all(0 <= segment['start_char'] < segment['stop_char'] <= len(row['message'])
                for row in proof['evaluations'] for segment in row['segment_alignment'])
     assert result['methodology'] == 'tribe_jev_planned_refinement'
-    # Even Jev's preferred candidate cannot bypass the deterministic fact guard.
+    # Even the editor's preferred candidate cannot bypass the deterministic fact guard.
     events.clear()
     winner[0] = 'c3'
     response = client.post('/refine', json={'message': original, 'persona': 'çilekeşi sevmeyen flörtüm',

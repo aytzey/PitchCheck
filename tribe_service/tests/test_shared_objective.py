@@ -25,7 +25,7 @@ def test_score_and_refine_share_objective_and_signed_selection(monkeypatch):
     reviews = [{"id": row["id"], "supported": True, "intent_preserved": True, "recipient_respected": True,
                 "voice_preserved": True, "issues": [], "context_fit": {key: 75 for key in llm_layer.CONTEXT_FIT_KEYS}}
                for row in rows]
-    monkeypatch.setattr(llm_layer, "_jev_refinement_reviews", lambda *args: (reviews, "offline-jev", {"choice": "c2"}))
+    monkeypatch.setattr(llm_layer, "_jev_refinement_reviews", lambda *args: (reviews, {"choice": "c2"}, {"served_model": "offline"}))
     selected = llm_layer.select_tribe_refinement(message, "A buyer comparing the requirements", "email", [],
                                                {"model": "offline", "decision_strategy": {"creative_brief": {}}}, rows)
     assert selected["tribe_guidance"]["selected_id"] == "c1"

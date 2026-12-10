@@ -471,8 +471,6 @@ def _patch_neuralset_hf_text_runtime() -> None:
     import importlib
     text_module = importlib.import_module("neuralset.extractors.text")
 
-    from torch.utils.data import DataLoader
-
     def hidden_states(outputs):
         return (outputs.hidden_states if "hidden_states" in outputs
                 else outputs.encoder_hidden_states + outputs.decoder_hidden_states)
@@ -491,6 +489,8 @@ def _patch_neuralset_hf_text_runtime() -> None:
         return out
 
     def get_batched_data(self, events, device):
+        from torch.utils.data import DataLoader
+
         loader = DataLoader(text_module.TextDataset(events), batch_size=self.batch_size, shuffle=False)
         for target_words, context in loader:
             text = list(context if self.contextualized else target_words)

@@ -559,6 +559,7 @@ def _call_openrouter(
     }
     started = time.monotonic()
     deadline = started + OPENROUTER_STEP_TIMEOUT
+    attempts = 0
     unavailable_retries = 0
     invalid_retried = False
     while True:
@@ -568,6 +569,7 @@ def _call_openrouter(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError
+            attempts += 1
             response = asyncio.run(_post_openrouter(payload, headers, min(OPENROUTER_TIMEOUT, remaining)))
             status = response.status_code
             response.raise_for_status()
@@ -583,6 +585,10 @@ def _call_openrouter(
                 raise PitchError("llm_invalid_output", "OpenRouter output failed normalization.") from None
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
+            if status == 400 and effort == "none":
+                effort = "minimal"
+                payload["reasoning"] = {"effort": effort}
+                continue
             retryable = _retryable_openrouter_status(status)
             error = PitchError("llm_unavailable", "OpenRouter request failed.")
         except (httpx.RequestError, TimeoutError):
@@ -601,7 +607,7 @@ def _call_openrouter(
                 "reasoning_effort": effort,
                 "seconds": round(time.monotonic() - started, 3),
                 "max_tokens": max_tokens,
-                "attempts": 1 + unavailable_retries + int(invalid_retried),
+                "attempts": attempts,
                 "usage": {key: usage[key] for key in (
                     "prompt_tokens", "completion_tokens", "total_tokens", "cost", "completion_tokens_details",
                 ) if key in usage},
@@ -2338,7 +2344,7 @@ def refine_pitch_message(
     (result, writer_plans), writer_call = _call_openrouter(
         system_prompt, prompt, OPENROUTER_REFINER_MODEL, "refinement_writer",
         _WRITER_SCHEMA, normalise, max_tokens=completion_budget,
-        reasoning_effort="none",
+        reasoning_effort="none" if "haiku" in OPENROUTER_REFINER_MODEL.lower() else "minimal",
     )
     result.update(model=writer_call["served_model"], writer_call=writer_call)
     if decision_strategy:

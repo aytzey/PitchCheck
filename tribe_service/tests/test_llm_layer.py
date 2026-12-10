@@ -1457,22 +1457,30 @@ def test_unfilled_field_blocks_source_and_draft_regardless_of_editor_scores(monk
         assert row["validators"]["placeholders"] == {"passed": False, "reason": "unfilled_placeholder"}
 
 
-@pytest.mark.parametrize(("configured", "repeats", "effort_override"), [
-    (False, 1, ""), (True, 30, ""), (False, 61, ""), (True, 1, "high"),
+@pytest.mark.parametrize(("configured_family", "repeats", "writer_effort", "effort_override"), [
+    (None, 1, "none", ""),
+    ("sonnet", 30, "minimal", ""),
+    (None, 61, "none", ""),
+    ("opus", 1, "minimal", ""),
+    ("opus", 1, "minimal", "low"),
 ])
-def test_all_steps_use_the_same_openrouter_contract(monkeypatch, configured, repeats, effort_override):
+def test_all_steps_use_the_same_openrouter_contract(
+    monkeypatch, configured_family, repeats, writer_effort, effort_override,
+):
     from tribe_service import llm_layer
 
     monkeypatch.setattr(llm_layer, "OPENROUTER_API_KEY", "test-key")
     monkeypatch.setattr(llm_layer, "OPENROUTER_REASONING_EFFORT", effort_override)
-    report_model, writer_model, decision_model = ("anthropic/report", "anthropic/writer", "anthropic/decision")
-    defaults = ("anthropic/claude-haiku-5.5",) * 3
-    if configured:
+    if configured_family:
+        report_model = "anthropic/report"
+        writer_model = f"anthropic/claude-{configured_family}-5.5"
+        editor_family = "opus" if configured_family == "sonnet" else "sonnet"
+        decision_model = f"anthropic/claude-{editor_family}-5.5"
         monkeypatch.setattr(llm_layer, "OPENROUTER_MODEL", report_model)
         monkeypatch.setattr(llm_layer, "OPENROUTER_REFINER_MODEL", writer_model)
         monkeypatch.setattr(llm_layer, "OPENROUTER_DECISION_MODEL", decision_model)
     else:
-        report_model, writer_model, decision_model = defaults
+        report_model = writer_model = decision_model = "anthropic/claude-haiku-5.5"
 
     calls = []
     client_model = "anthropic/expensive-client-model"
@@ -1511,7 +1519,7 @@ def test_all_steps_use_the_same_openrouter_contract(monkeypatch, configured, rep
         assert spec["strict"] is True
         check_objects(spec["schema"])
         name = spec["name"]
-        effort = effort_override or {"refinement_writer": "none", "refinement_review": "minimal"}.get(name)
+        effort = effort_override or {"refinement_writer": writer_effort, "refinement_review": "minimal"}.get(name)
         assert payload.get("reasoning") == ({"effort": effort} if effort else None)
         expected = {"persuasion_report": report_model, "refinement_plan": decision_model,
                     "refinement_writer": writer_model, "refinement_review": decision_model}
@@ -1550,19 +1558,58 @@ def test_all_steps_use_the_same_openrouter_contract(monkeypatch, configured, rep
     assert calls == ["persuasion_report", "refinement_plan"] + ["refinement_writer", "refinement_review"] * 2
 
 
-def test_model_environment_overrides_are_read_at_import(monkeypatch):
+def test_openrouter_environment_overrides_are_read_at_import(monkeypatch):
     import subprocess
     import sys
 
-    models = {"OPENROUTER_MODEL": "anthropic/report", "OPENROUTER_REFINER_MODEL": "anthropic/writer",
-              "OPENROUTER_DECISION_MODEL": "anthropic/decision"}
-    for name, value in models.items():
+    settings = {"OPENROUTER_MODEL": "anthropic/report", "OPENROUTER_REFINER_MODEL": "anthropic/writer",
+                "OPENROUTER_DECISION_MODEL": "anthropic/decision", "OPENROUTER_REASONING_EFFORT": "low"}
+    for name, value in settings.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     check = "from tribe_service import llm_layer; import os; " + "; ".join(
-        f"assert llm_layer.{name} == os.environ[{name!r}]" for name in models
+        f"assert llm_layer.{name} == os.environ[{name!r}]" for name in settings
     )
     subprocess.run([sys.executable, "-c", check], check=True)
+
+
+@pytest.mark.parametrize("retry_status", [400, 429])
+def test_openrouter_retries_none_effort_once_without_spending_transport_budget(monkeypatch, caplog, retry_status):
+    from tribe_service import llm_layer
+
+    monkeypatch.setattr(llm_layer, "OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr(llm_layer, "OPENROUTER_REFINER_MODEL", "anthropic/claude-opus-5.5")
+    monkeypatch.setattr(llm_layer, "OPENROUTER_REASONING_EFFORT", "none")
+    monkeypatch.setattr(llm_layer, "OPENROUTER_MAX_RETRIES", 1)
+    monkeypatch.setattr(llm_layer.time, "sleep", lambda _: None)
+    private = "Private synthetic customer text in upstream error body."
+    candidates = ["How about going for a walk together?", "Shall we take a walk?", "Want to come on a walk with me?"]
+    responses = [
+        _mock_openrouter_response(private, status_code=400),
+        _mock_openrouter_response(private, status_code=retry_status),
+        _mock_openrouter_response(json.dumps(writer_output(candidates=candidates))),
+    ]
+    efforts = []
+
+    async def post(self, url, **kwargs):
+        efforts.append(kwargs["json"]["reasoning"]["effort"])
+        return responses.pop(0)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    args = ("Would you join me for a walk?", "A friend", "general")
+    if retry_status == 400:
+        with pytest.raises(PitchError) as exc:
+            refine_pitch_message(*args, force_rewrite=True)
+        assert exc.value.reason == "llm_unavailable"
+        assert private not in str(exc.value)
+        assert efforts == ["none", "minimal"]
+    else:
+        call = refine_pitch_message(*args, force_rewrite=True)["writer_call"]
+        assert efforts == ["none", "minimal", "minimal"]
+        assert call["attempts"] == len(efforts)
+        assert call["reasoning"] == {"effort": "minimal"}
+        assert call["reasoning_effort"] == "minimal"
+    assert private not in caplog.text
 
 
 @pytest.mark.parametrize("kind, reason, attempts", [

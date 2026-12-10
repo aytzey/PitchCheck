@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 import tribe_service.app as service_app
 from tribe_service.app import app
+from tribe_service.errors import PitchError
 from tribe_service.gpu_arbiter import GpuArbiter, GpuOutOfMemoryError, GpuReading
 
 client = TestClient(app)
@@ -399,20 +400,15 @@ class TestScore:
 
     @pytest.mark.parametrize("reason", ["llm_unavailable", "llm_refused", "llm_invalid_output"])
     def test_llm_reason_is_read_from_exception(self, reason, monkeypatch, caplog):
-        class ProviderError(RuntimeError):
-            pass
-
         def fail_refine(**_):
-            error = ProviderError("confidential customer copy")
-            error.reason = reason
-            raise error
+            raise PitchError(reason, "confidential customer copy")
 
         monkeypatch.setattr(service_app, "refine_pitch_message", fail_refine)
         response = client.post("/refine", json={"message": "A valid pitch", "persona": "A friend"})
         assert response.status_code == 502
         assert isinstance(response.json()["detail"], str)
         assert response.json()["reason"] == reason
-        assert f"{reason} ProviderError" in caplog.text
+        assert f"{reason} PitchError" in caplog.text
         assert "confidential" not in caplog.text
 
     def test_refine_selects_a_measured_candidate_and_rejects_invented_proof(self, monkeypatch):
@@ -568,6 +564,16 @@ class TestScore:
         assert res.status_code == 503
         assert "OpenRouter API key is missing" in res.json()["detail"]
         assert res.json()["reason"] == "llm_unavailable"
+
+
+def test_refine_measurements_keep_candidate_ids_when_measured_individually():
+    message, persona = "Would you join me for coffee?", "A colleague"
+    candidates = ["Shall we get coffee together?", "Do you want to join me for coffee?", "Coffee together sometime?"]
+    batch = service_app._measure_refine_candidates(message, candidates, persona, "general")
+    singles = [service_app._measure_refine_text(text, persona, "general", name)
+               for text, name in zip([message, *candidates], ["original", "c1", "c2", "c3"], strict=True)]
+    assert [item["id"] for item in batch] == [item["id"] for item in singles] == ["original", "c1", "c2", "c3"]
+    assert [item["neural_score"] for item in batch] == [item["neural_score"] for item in singles]
 
 
 class TestPitchServerAuth:

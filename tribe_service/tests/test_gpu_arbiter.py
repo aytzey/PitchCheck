@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tribe_service import gpu_arbiter as gpu
+from tribe_service.errors import PitchError
 
 
 @pytest.fixture
@@ -134,7 +135,7 @@ def test_loaded_idle_model_yields_to_foreign_demand(runtime, reading):
     asyncio.run(run())
 
 
-def test_waiting_background_job_releases_idle_model_then_unloads_after_running(runtime):
+def test_waiting_background_job_releases_for_foreign_demand_then_keeps_model_warm(runtime):
     state, arbiter = runtime
     state.loaded = True
     state.reading = gpu.GpuReading(12, 4, 16, 0)
@@ -151,8 +152,9 @@ def test_waiting_background_job_releases_idle_model_then_unloads_after_running(r
         assert arbiter.status()["last_reason"]["reason"] == "yield_foreign_demand"
         state.reading = gpu.GpuReading(4, 12, 16, 0)
         assert await asyncio.wait_for(task, 1) == "ran"
-        assert state.unloads == 2
-        assert not state.loaded
+        await arbiter.run(lambda: None, priority="background", words=20)
+        assert state.unloads == 1
+        assert state.loaded
 
     asyncio.run(run())
 
@@ -313,3 +315,31 @@ def test_monitor_samples_idle_time_and_ignores_own_job_utilization(runtime, monk
             await arbiter.drain()
 
     asyncio.run(run())
+
+
+def test_monitor_counts_own_reservation_as_available(runtime):
+    state, arbiter = runtime
+    state.loaded = True
+    state.reserved = 4
+    state.reading = gpu.GpuReading(11, 5, 16, 0)
+
+    async def run():
+        monitor = asyncio.create_task(arbiter.monitor())
+        try:
+            await wait_until(lambda: any(hour["sample_count"] for hour in arbiter.status()["availability"]["hours"].values()))
+            sampled = next(hour for hour in arbiter.status()["availability"]["hours"].values() if hour["sample_count"])
+            assert sampled["free_share"] == 1
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error, reason", [
+    (gpu.GpuBusyError, "gpu_busy"), (gpu.GpuOutOfMemoryError, "gpu_oom"),
+    (gpu.ScoreQueueTimeoutError, "queue_timeout"), (gpu.ScoreRunTimeoutError, "timeout"),
+])
+def test_arbiter_errors_use_pitch_error_contract(error, reason):
+    assert isinstance(error(), PitchError)
+    assert error().reason == reason

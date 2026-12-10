@@ -69,6 +69,7 @@ from tribe_service.auth import (
     InvalidCredentialUpdateError,
     InvalidCredentialsError,
 )
+from tribe_service.errors import PitchError
 
 LOGGER = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -246,7 +247,7 @@ async def _score_text_with_backpressure(message: str):
 
 
 def _service_error(exc: Exception, *, detail: str, status: int, queue_detail: str, timeout_detail: str):
-    reason = getattr(exc, "reason", None)
+    reason = exc.reason if isinstance(exc, PitchError) else "internal_error"
     if reason == "queue_timeout":
         status, detail = 429, queue_detail
     elif reason == "timeout":
@@ -257,7 +258,7 @@ def _service_error(exc: Exception, *, detail: str, status: int, queue_detail: st
         status, detail = 503, "The GPU ran out of memory. Try again shortly."
     elif isinstance(exc, RuntimeError) and "API key is missing" in str(exc):
         status, detail, reason = 503, "OpenRouter API key is missing.", "llm_unavailable"
-    elif isinstance(reason, str) and reason.startswith("llm_"):
+    elif reason.startswith("llm_"):
         status, detail = 502, "The language model could not complete the request."
     elif reason == "validation_rejected":
         status, detail = 422, "The result did not pass validation."
@@ -429,35 +430,39 @@ async def score_pitch(request: PitchScoreRequest, _: str = Depends(require_auth)
         )
 
 
+def _measure_refine_text(text: str, persona: str, platform: str, measurement_id: str) -> dict:
+    predictions = score_text(text)
+    raw, fmri, signals = analyze_predictions(predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE)
+    evidence = _augment_persuasion_evidence(text, persona, platform, raw, fmri)
+    return {
+        "id": measurement_id, "message": text,
+        "model_id": TRIBE_MODEL_ID, "mode": "mock" if TRIBE_ALLOW_MOCK else "model",
+        "neural_score": round(evidence_score_from_analysis(signals, evidence), 3),
+        "quality_weight": float((fmri.get("empirical_evidence") or {}).get("quality_weight", 0)),
+        "neural_signals": signals, "neuro_axes": neuro_axes_from_analysis(signals, evidence),
+        "voxel_count": fmri["voxel_count"], "segments": fmri["segments"],
+        "temporal_trace": fmri.get("temporal_trace", []),
+        "temporal_trace_basis": fmri.get("temporal_trace_basis", "unknown"),
+        "text_feature_model": fmri.get("text_feature_model"),
+        "expected_text_feature_model": fmri.get("expected_text_feature_model"),
+        "text_feature_compatible": fmri.get("text_feature_compatible") is True,
+        "response_features": {key: raw[key] for key in (
+            "global_mean_abs", "global_peak_abs", "focus_ratio", "spatial_spread", "sustain_ratio", "arc_ratio",
+        ) if key in raw},
+        "empirical_evidence": fmri.get("empirical_evidence"),
+        "segment_alignment": fmri.get("segment_alignment", []),
+        "alignment_status": fmri.get("alignment_status", "model_segments_unavailable"),
+        "runtime_provenance": fmri.get("runtime_provenance", {}),
+    }
+
+
 def _measure_refine_candidates(message: str, candidates: list[str], persona: str, platform: str,
                                baseline: dict | None = None) -> list[dict]:
-    measurements = [baseline] if baseline is not None else []
-    texts = candidates if baseline is not None else [message, *candidates]
-    for index, text in enumerate(texts, start=1 if baseline is not None else 0):
-        predictions = score_text(text)
-        raw, fmri, signals = analyze_predictions(predictions, text_input_mode=TRIBE_TEXT_INPUT_MODE)
-        evidence = _augment_persuasion_evidence(text, persona, platform, raw, fmri)
-        measurements.append({
-            "id": "original" if index == 0 else f"c{index}", "message": text,
-            "model_id": TRIBE_MODEL_ID, "mode": "mock" if TRIBE_ALLOW_MOCK else "model",
-            "neural_score": round(evidence_score_from_analysis(signals, evidence), 3),
-            "quality_weight": float((fmri.get("empirical_evidence") or {}).get("quality_weight", 0)),
-            "neural_signals": signals, "neuro_axes": neuro_axes_from_analysis(signals, evidence),
-            "voxel_count": fmri["voxel_count"], "segments": fmri["segments"],
-            "temporal_trace": fmri.get("temporal_trace", []),
-            "temporal_trace_basis": fmri.get("temporal_trace_basis", "unknown"),
-            "text_feature_model": fmri.get("text_feature_model"),
-            "expected_text_feature_model": fmri.get("expected_text_feature_model"),
-            "text_feature_compatible": fmri.get("text_feature_compatible") is True,
-            "response_features": {key: raw[key] for key in (
-                "global_mean_abs", "global_peak_abs", "focus_ratio", "spatial_spread", "sustain_ratio", "arc_ratio",
-            ) if key in raw},
-            "empirical_evidence": fmri.get("empirical_evidence"),
-            "segment_alignment": fmri.get("segment_alignment", []),
-            "alignment_status": fmri.get("alignment_status", "model_segments_unavailable"),
-            "runtime_provenance": fmri.get("runtime_provenance", {}),
-        })
-    return measurements
+    source = baseline if baseline is not None else _measure_refine_text(message, persona, platform, "original")
+    return [source, *(
+        _measure_refine_text(text, persona, platform, f"c{index}")
+        for index, text in enumerate(candidates, start=1)
+    )]
 
 
 @app.post("/refine")

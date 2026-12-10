@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 
 from starlette.concurrency import run_in_threadpool
 
+from tribe_service.errors import PitchError
+
 LOGGER = logging.getLogger(__name__)
 ISTANBUL = ZoneInfo("Europe/Istanbul")
 WEEK_SECONDS = 7 * 24 * 3600
@@ -38,29 +40,35 @@ TRIBE_GPU_LONG_TEXT_WORDS = _env_float("TRIBE_GPU_LONG_TEXT_WORDS", 400, 1)
 TRIBE_GPU_FOREIGN_BUSY_UTIL = _env_float("TRIBE_GPU_FOREIGN_BUSY_UTIL", 50, 0)
 TRIBE_GPU_POLL_SECONDS = _env_float("TRIBE_GPU_POLL_SECONDS", 5, 0.1)
 TRIBE_BACKGROUND_MAX_WAIT_SECONDS = _env_float("TRIBE_BACKGROUND_MAX_WAIT_SECONDS", 1800, 0.1)
-TRIBE_BACKGROUND_IDLE_UNLOAD_SECONDS = _env_float("TRIBE_BACKGROUND_IDLE_UNLOAD_SECONDS", 0, 0)
+TRIBE_BACKGROUND_IDLE_UNLOAD_SECONDS = _env_float("TRIBE_BACKGROUND_IDLE_UNLOAD_SECONDS", 30, 0)
 TRIBE_GPU_YIELD_FREE_GB = _env_float("TRIBE_GPU_YIELD_FREE_GB", 2, 0)
 TRIBE_GPU_SAMPLE_SECONDS = _env_float("TRIBE_GPU_SAMPLE_SECONDS", 60, 1)
 
 
-class GpuBusyError(RuntimeError):
+class _ArbiterError(PitchError):
+    def __init__(self, message: str = "") -> None:
+        super().__init__(self.reason, message or self.reason.replace("_", " "))
+
+
+class GpuBusyError(_ArbiterError):
     reason = "gpu_busy"
 
 
-class GpuOutOfMemoryError(RuntimeError):
+class GpuOutOfMemoryError(_ArbiterError):
     reason = "gpu_oom"
 
 
-class ScoreQueueTimeoutError(TimeoutError):
+class ScoreQueueTimeoutError(_ArbiterError):
     reason = "queue_timeout"
 
 
-class ScoreRunTimeoutError(TimeoutError):
+class ScoreRunTimeoutError(_ArbiterError):
     reason = "timeout"
 
 
 def log_worker_error(exc: BaseException, reason: str | None = None) -> None:
-    LOGGER.warning("%s %s", reason or getattr(exc, "reason", "internal_error"), type(exc).__name__)
+    LOGGER.warning("%s %s", reason or (exc.reason if isinstance(exc, PitchError) else "internal_error"),
+                   type(exc).__name__)
 
 
 def _log_detached_worker_result(task: asyncio.Task) -> None:
@@ -145,12 +153,12 @@ class _Availability:
             self.hour_counts = _Counts()
         self.hour = hour
 
-    def record(self, now: float, reading: GpuReading | None, foreign: bool) -> None:
+    def record(self, now: float, reading: GpuReading | None, foreign: bool, own_gb: float = 0) -> None:
         self.roll_hour(now)
         self._prune(now, self.limit - 1)
         if reading is not None:
             index = datetime.fromtimestamp(now, ISTANBUL).hour
-            free = reading.free_gb >= TRIBE_GPU_MIN_FREE_GB
+            free = reading.free_gb + own_gb >= TRIBE_GPU_MIN_FREE_GB
             self.samples.append((now, index, free, foreign))
             self.hours[index].add(free, foreign)
             self.hour_counts.add(free, foreign)
@@ -361,9 +369,6 @@ class GpuArbiter:
                 self._last_priority = priority
                 self._set_phase(None)
                 self._wake_head()
-                if (priority == "background" and TRIBE_BACKGROUND_IDLE_UNLOAD_SECONDS == 0
-                        and self._head() is None and self._is_loaded()):
-                    await self._yield("idle_timeout")
 
         return await await_worker(self._spawn(worker()), timeout)
 
@@ -418,7 +423,7 @@ class GpuArbiter:
                 if sample:
                     foreign = (still_idle and self._latest is not None
                                and self._latest.utilization >= TRIBE_GPU_FOREIGN_BUSY_UTIL)
-                    self._availability.record(time.time(), self._latest, foreign)
+                    self._availability.record(time.time(), self._latest, foreign, self._own)
                     next_sample = now + TRIBE_GPU_SAMPLE_SECONDS
                 if idle and still_idle and self._head() is None:
                     if self._foreign_demand():

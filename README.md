@@ -274,6 +274,17 @@ codex mcp add pitch --url https://aytzey--pitchserver-web.us-east.modal.run/mcp 
 
 Set `PITCH_MCP_TOKEN` in the Codex process environment to the emitted token before connecting.
 
+On Modal, any request to `/mcp` starts the GPU container. That includes the handshake (`initialize`, `notifications/initialized`, `tools/list`) a client sends when a session opens, and Modal also bills the 300-second idle window that follows, about $0.07–0.12 per start. A client registered with the HTTP endpoint above therefore pays for a GPU start every time a session opens, even if it never calls a tool. Connect clients that open sessions often through a local stdio bridge that answers the handshake itself and forwards only tool calls. The bridge on the owner's machines and on OpenBot also keeps a spending ledger with daily and monthly caps (private repository `aytzey/berlika-openbot`, `sunucu/pitch-ikna/`).
+
+To add a token without starting the GPU, edit the auth file on the `pitchserver-auth` volume while no container is running (`modal container list` is empty). The server rereads the file when it changes.
+
+```bash
+modal volume get pitchserver-auth /pitchserver_auth.json ./auth.json
+PITCHSERVER_AUTH_FILE=./auth.json python -m tribe_service.auth token add my-agent
+modal volume put --force pitchserver-auth ./auth.json /pitchserver_auth.json
+shred -u ./auth.json && rm -f ./.auth.json.lock
+```
+
 | Tool | What it does |
 | --- | --- |
 | `pitch_score` | Measure one text and return a compact report with a score, strengths, risks and up to three moves. |
